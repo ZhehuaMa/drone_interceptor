@@ -72,6 +72,20 @@ inline double boresightAzimuth(const Eigen::Matrix3d& R_b2n, const Eigen::Matrix
     return std::atan2(bz.y(), bz.x());
 }
 
+// LESO backend injection (guidance.backend = "leso"): the LOS-space LESO
+// (leso_guidance.h) replaces the PN/APN lateral law and adds a bounded
+// terminal elevation term + a yaw-rate feedforward; the WHOLE tail machinery
+// (tilt caps, thrust-azimuth budget, nose-up cap, FOV clamp, EMA, slew
+// governor, two-channel rates, vertical-priority throttle) is shared with the
+// IMM-UKF path — default-constructed inactive => byte-identical legacy path.
+struct LesoInput {
+    bool active = false;
+    double a_az = 0.0;          // m/s^2, along +e_az (signed, pre-attenuated)
+    double a_el = 0.0;          // m/s^2, along +e_el (signed, pre-attenuated)
+    double yaw_rate_ff = 0.0;   // rad/s, world-z rate feedforward (x2_az)
+    double el_term_max = 3.0;   // m/s^2, cap on the additive vertical el term
+};
+
 class AdvancedHybridController {
 public:
     double N;
@@ -404,7 +418,8 @@ public:
                                         const Eigen::Vector3d& a_own_world = Eigen::Vector3d::Zero(),
                                         double boresight_el_meas = std::numeric_limits<double>::quiet_NaN(),
                                         bool radar_owns_guidance = false,
-                                        bool radar_close_range = false) {
+                                        bool radar_close_range = false,
+                                        const LesoInput& leso = LesoInput()) {
         (void)v_est;
         (void)target_speed;
         if (launch_pending_) {   // latch the mission-relative time base on the first control tick
@@ -455,6 +470,23 @@ public:
         last_rn_ema_t_ = t;
 
         // ---- (A) Bearing-only lateral guidance -------------------------------------------
+        // Lateral direction in world horizontal plane: perpendicular to LOS projected to xy.
+        Eigen::Vector2d e_los_xy(r_est(0), r_est(1));
+        if (e_los_xy.norm() < 1e-3) e_los_xy << 1.0, 0.0;
+        e_los_xy.normalize();
+        Eigen::Vector2d e_perp_xy(-e_los_xy(1), e_los_xy(0));  // 90 deg CCW = +e_az
+        Eigen::Vector2d a_lat_world = Eigen::Vector2d::Zero();
+        if (leso.active) {
+            // LESO backend: the lateral law is the (already-guarded, signed)
+            // az-channel command along +e_az; only the shared authority
+            // attenuations apply here (bank taper, pitch-keyed tilt taper).
+            // PN/APN are skipped entirely (x3 and the geometric APN reconstruct
+            // the same quantity — running both double-counts the lead).
+            // The observability dither below still runs (its gates unchanged):
+            // the parallel IMM-UKF needs the parallax for the range-keyed gates,
+            // and the LESO's a_M input cancels it by design.
+            a_lat_world = (att_lat * att_bank * leso.a_az) * e_perp_xy;
+        } else {
         // LOS rate from the measured bearing ONLY (clean, no 1/r blowup, no v_est noise).
         double lambda_dot = los_rate;
         // Deadband: a steady bearing (<0.02 rad/s) yields ZERO lateral lead. Stops residual bearing
@@ -480,13 +512,8 @@ public:
                                    std::max(lat_decay_start_ - terminal_brake_range_, 1.0), 0.0, 1.0);
         a_lat_mag *= lateral_decay_floor_ + (1.0 - lateral_decay_floor_) * lat_f;
         a_lat_mag *= att_lat * att_bank;
-        // Lateral direction in world horizontal plane: perpendicular to LOS projected to xy.
-        Eigen::Vector2d e_los_xy(r_est(0), r_est(1));
-        if (e_los_xy.norm() < 1e-3) e_los_xy << 1.0, 0.0;
-        e_los_xy.normalize();
-        Eigen::Vector2d e_perp_xy(-e_los_xy(1), e_los_xy(0));  // 90 deg CCW
         const double turn_sign = (lambda_dot >= 0.0) ? 1.0 : -1.0;
-        Eigen::Vector2d a_lat_world = turn_sign * a_lat_mag * e_perp_xy;
+        a_lat_world = turn_sign * a_lat_mag * e_perp_xy;
         // Active observability dither (mid-course only): lateral sinusoid for monocular scale/depth.
         // Suppressed while the radar owns guidance: the radar gives absolute scale directly, so the
         // monocular-observability job the dither does is redundant during radar-only flight, and the
@@ -499,23 +526,6 @@ public:
         //      the last live bbox for 0.5 s (~vision_hold) so a dropout frame cannot re-arm it.
         //  (b) radar range: a fresh radar track showing the target inside dither_radar_range — works
         //      after the vision lock too (the radar cache keeps updating; only fusion disengages).
-        bool dither_suppressed_by_bbox = false;
-        if (dither_max_bbox_ > 0.0) {
-            double s_eff = bbox_size;
-            if (s_eff <= 0.0 && last_bbox_t_ >= 0.0 && (t - last_bbox_t_) < 0.5) {
-                s_eff = last_bbox_size_;
-            }
-            dither_suppressed_by_bbox = s_eff >= dither_max_bbox_;
-        }
-        if (bbox_size > 0.0) {
-            last_bbox_size_ = bbox_size;
-            last_bbox_t_ = t;
-        }
-        if (dither_amp_ > 0.0 && r_norm > dither_min_range_ && !radar_owns_guidance &&
-            !dither_suppressed_by_bbox && !radar_close_range) {
-            const double a_dither = dither_amp_ * att_bank * std::sin(2.0 * M_PI * dither_freq_ * t);
-            a_lat_world += a_dither * e_perp_xy;
-        }
         // Geometric APN: classic PN lags a turning target. Recover the target lateral accel from
         // TRUE-PN geometry + IMU: a_t_perp = range*ydot + 2*lambda_dot*v_range + a_own_perp.
         // EMA a_own_perp with the SAME tc as ydot so the ownship-dither component cancels for a
@@ -544,6 +554,28 @@ public:
             if (std::abs(a_t_perp_geom) > K_apn_min_at_) {
                 a_lat_world += K_apn_ * att_lat * att_bank * a_t_perp_geom * e_perp_xy;
             }
+        }
+        }  // !leso.active (legacy PN/APN lateral path)
+
+        // Active observability dither (mid-course only; shared by BOTH backends): lateral sinusoid
+        // for monocular scale/depth. The parallel IMM-UKF needs the parallax for every range-keyed
+        // gate; the LESO is angle-only and its a_M input cancels the dither by design.
+        bool dither_suppressed_by_bbox = false;
+        if (dither_max_bbox_ > 0.0) {
+            double s_eff = bbox_size;
+            if (s_eff <= 0.0 && last_bbox_t_ >= 0.0 && (t - last_bbox_t_) < 0.5) {
+                s_eff = last_bbox_size_;
+            }
+            dither_suppressed_by_bbox = s_eff >= dither_max_bbox_;
+        }
+        if (bbox_size > 0.0) {
+            last_bbox_size_ = bbox_size;
+            last_bbox_t_ = t;
+        }
+        if (dither_amp_ > 0.0 && r_norm > dither_min_range_ && !radar_owns_guidance &&
+            !dither_suppressed_by_bbox && !radar_close_range) {
+            const double a_dither = dither_amp_ * att_bank * std::sin(2.0 * M_PI * dither_freq_ * t);
+            a_lat_world += a_dither * e_perp_xy;
         }
 
         // ---- (A) Axial guidance: cruise ceiling with maneuverability and visual proximity caps ----
@@ -679,6 +711,16 @@ public:
         const double a_z_raw = K_az_ * (v_z_desired - v_z);
         double a_z = std::isfinite(a_z_raw) ? clamp(a_z_raw, -a_z_limit_, a_z_limit_)
                                             : (has_last_az_ ? last_a_z_ : 0.0);
+        // LESO elevation channel: enters as a BOUNDED additive vertical term,
+        // ramped in inside the terminal band only (at co-altitude el->0 its
+        // vertical part ->0; unblended mid-course use would double-count the
+        // climb objective against the cascaded altitude track above).
+        if (leso.active && terminal_tilt_range_ > 1e-3 && r_norm < terminal_tilt_range_) {
+            const double el_ramp = clamp((terminal_tilt_range_ - r_norm) / terminal_tilt_range_, 0.0, 1.0);
+            a_z = clamp(a_z + el_ramp * clamp(leso.a_el * std::cos(los_el),
+                                              -leso.el_term_max, leso.el_term_max),
+                        -a_z_limit_, a_z_limit_);
+        }
         // Slew limit |da_z/dt|: the z-estimate can jump O(10 m) in one cycle; ramp a_z instead of
         // stepping it (which would pitch the body over).
         if (has_last_az_ && t > last_az_t_) {
@@ -953,6 +995,12 @@ public:
             omega_world = (K_att * std::atan2(crn, z_meas.dot(z_cmd))) * (cr / crn);
         }
         omega_world(2) += K_yaw * los_az_err;
+        if (leso.active) {
+            // Yaw-lock feedforward (doc 7.1's zero-lag FOV lock in world-rate
+            // form: the world-z rate that tracks the LOS azimuth plane IS x2_az
+            // — no Euler conversion needed on this interface).
+            omega_world(2) += leso.yaw_rate_ff;
+        }
         const Eigen::Vector3d omega_body = R_b2n.transpose() * omega_world;
 
         // ---- (B) Thrust: magnitude to realize the vertical component + tilt overhead --------

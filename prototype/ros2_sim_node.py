@@ -433,6 +433,24 @@ SCENARIOS = {
         detect_min_size=25.0, radar=True,
         bbox_overbound=1.6, bbox_overbound_until=8.0),
 
+    # ---- LESO backend A/B scenarios (mirror prototype/sim_test_leso.py) ------
+    # AirSim balloon ceiling (radius 10, 5 m/s) and headroom (8 m/s) orbits —
+    # the high-dynamic class the LESO backend targets. Run both backends:
+    #   ./run_scenario.sh orbit_5                              # IMM-UKF baseline
+    #   ./run_scenario.sh orbit_5 extra_params:=guidance.backend=leso
+    'orbit_5': dict(
+        target_init=[60.0, 0.0, 12.0],
+        vel_fn=lambda t: [-5.0 * math.sin(0.5 * t), 5.0 * math.cos(0.5 * t), 0.0],
+        uav_init=[0.0, 0.0, 10.0], uav_yaw=0.0,
+        sim_time=25.0, noise_pos=1.5, noise_size=2.0,
+        target_width=1.5, dropout=None, detect_min_size=15.0),
+    'orbit_8': dict(
+        target_init=[60.0, 0.0, 12.0],
+        vel_fn=lambda t: [-8.0 * math.sin(0.8 * t), 8.0 * math.cos(0.8 * t), 0.0],
+        uav_init=[0.0, 0.0, 10.0], uav_yaw=0.0,
+        sim_time=25.0, noise_pos=1.5, noise_size=2.0,
+        target_width=1.5, dropout=None, detect_min_size=15.0),
+
     # ---- Terminal entry-speed tests ----
     # Isolate the terminal vision phase from the mid-course: the interceptor starts already at
     # cruise speed V aimed straight at the target, ~45 m out (the AirSim radar->vision handover
