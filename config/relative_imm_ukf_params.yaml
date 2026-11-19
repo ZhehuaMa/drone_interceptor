@@ -4,13 +4,53 @@ interceptor_node_relative_imm_ukf:
     collision_detection_enable: false
     collision_min_ratio: 0.2
 
+    # ---- Guidance backend switch (A/B) ---------------------------------------
+    # "imm_ukf" (default): PN/APN over the 10D relative IMM-UKF state.
+    # "leso": gyro-decoupled LOS filter + per-channel 3rd-order LESO
+    # (leso_guidance.h; doc/leso_dev_plan.md). The mission script's
+    # --guidance-backend CLI overrides this per run. leso.* tuning below is
+    # the AIRSIM profile (deployed-noise hardened, 2026-11-16): the harness
+    # (ros2_sim_node, 1.5 px noise) prefers the hotter defaults in the node
+    # (N 5.5 etc.) — override per scenario via extra_params when needed.
+    guidance:
+      backend: "imm_ukf"
+    # LESO backend tuning — HOT/HARNESS profile (ideal-ish detector, matches
+    # the node's struct defaults). The AIRSIM cold profile (detector-jitter
+    # hardened: lower N, heavier smoothing, yaw-ff off, multiplicative eta
+    # noise, b0 authority ramp) is applied by airsim_intercept_mission.py's
+    # apply_interceptor_profile when --guidance-backend leso — the mission
+    # script is where deployed-detector knowledge lives. Keys here mirror the
+    # hot struct defaults for visibility.
+    leso:
+      wo: 15.0
+      N: 5.5
+      N_low: 4.5
+      x2_ctrl_tau: 0.02
+      x2_deadband: 0.015
+      yaw_ff_gain: 1.0
+      yaw_ff_tau: 0.05
+      yaw_ff_max: 3.0
+      a_lat_max: 12.0
+      eta_q: 0.02
+      eta_sigma_frac: 0.0
+      eta_r_floor: 0.01
+      eta_gain_cap: 2.5
+      atten_floor: 0.4
+      d_ff_gain: 0.0
+      b0_auth_full: 0.10
+      b0_auth_floor: 0.15
+      el_term_max: 3.0
+      use_estimator_width: true
+
     # Accelerometer bias in body frame, subtracted before the strapdown preintegration
     # (dv_own = ∫(R·(f_imu − bias) − g)dt). The ROS2 Python sim harness publishes a bias-free
-    # IMU, so zeros there. Real-hardware calibration (2026-11-09, ARROWF405V5, 11600 静置
+    # IMU, so zeros there. 
+    imu_bias: [0.0, 0.0, 0.0]
+    # Real-hardware calibration (2026-11-09, ARROWF405V5, 11600 静置
     # 样本/60s, imu_bias_calibration.py; 电机静止): x/y 可忽略, z=+6.9mg 主导。
     # 验证: 标定后无桨 MISSION own_vz 漂移 0.33 -> 0.02 m/s² (17x); 偏置随温度漂移,
     # 大温差/长间隔后建议重标 (冷机首任务的旧漂移可能与热机标定值不符)。
-    imu_bias: [0.0026, -0.0014, 0.0675]
+    # imu_bias: [0.0026, -0.0014, 0.0675]
 
     # Topic names are read at startup; restart the node after changing them.
     topics:

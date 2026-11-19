@@ -198,6 +198,60 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.terminal_speed_floor", 0.0);
     this->declare_parameter<double>("controller.terminal_speed_bbox_threshold", 120.0);
     this->declare_parameter<double>("controller.terminal_speed_los_rate_threshold", 0.05);
+    // ---- LESO guidance backend (guidance.backend = "leso") --------------------------------
+    // Angle-space LOS filter + 3rd-order multi-rate LESO replacing the lateral
+    // law (see leso_guidance.h / doc/leso_dev_plan.md section 4). Defaults are
+    // the prototype-swept values (30 Hz vision + 100 Hz IMU); wo tuning cap is
+    // ~22 (noise-governed; the discrete instability the doc's batch gains had
+    // does not exist in the ZOH form, but the a_cmd jitter grows with wo).
+    this->declare_parameter<std::string>("guidance.backend", "imm_ukf");
+    // Consumed as the LESO eta filter's size-noise sigma (retained profile key,
+    // previously declared only in the yaml).
+    this->declare_parameter<double>("perception.bbox_size_std_dev", 2.0);
+    this->declare_parameter<double>("leso.wo", 15.0);
+    this->declare_parameter<double>("leso.N", 5.5);              // slow-LOS navigation constant
+    this->declare_parameter<double>("leso.N_low", 4.5);          // fast-LOS scheduled value
+    this->declare_parameter<double>("leso.N_ldot_lo", 0.4);      // rad/s, |lam_dot| sched window
+    this->declare_parameter<double>("leso.N_ldot_hi", 1.0);
+    this->declare_parameter<double>("leso.k_nl", 0.5);           // m/s^2 smooth sliding-mode gain
+    this->declare_parameter<double>("leso.delta_nl", 0.05);      // rad/s tanh width
+    this->declare_parameter<double>("leso.d_ff_gain", 0.0);      // d-hat feedforward (default OFF)
+    this->declare_parameter<double>("leso.b0_ff_gate", 0.10);    // d-hat ff close-range gate
+    this->declare_parameter<double>("leso.a_ff_max", 4.0);       // m/s^2 d-hat ff clamp
+    this->declare_parameter<double>("leso.a_lat_max", 12.0);     // m/s^2 per-channel clamp (harness; AirSim yaml 8)
+    this->declare_parameter<double>("leso.eta_gain_cap", 2.5);   // 1/s, cap on eta in N*eta
+    this->declare_parameter<double>("leso.eta_atten_lo", 1.0);   // eta-keyed close attenuation
+    this->declare_parameter<double>("leso.eta_atten_hi", 3.0);
+    this->declare_parameter<double>("leso.atten_floor", 0.4);
+    this->declare_parameter<double>("leso.x2_deadband", 0.015);  // rad/s (harness; AirSim yaml 0.03)
+    this->declare_parameter<double>("leso.x2_ctrl_tau", 0.02);   // s, EMA on control-side lam_dot (harness; AirSim yaml 0.35)
+    this->declare_parameter<double>("leso.d_max", 15.0);         // rad/s^2 x3 clamp
+    this->declare_parameter<double>("leso.innov_gate", 0.35);    // rad, vision innovation gate cap
+    this->declare_parameter<double>("leso.eta_q", 0.02);         // (1/s)^2/s eta PSD (harness; AirSim yaml 0.01)
+    this->declare_parameter<double>("leso.eta_sigma_frac", 0.0);// multiplicative size 1-sigma (harness; AirSim yaml 0.15)
+    this->declare_parameter<double>("leso.eta_r_floor", 0.01);   // eta measurement-variance floor
+    this->declare_parameter<double>("leso.quarantine_s", 0.0);   // s after mission start: ignore
+                                                                 // vision (launch pitch-over outliers)
+    this->declare_parameter<double>("leso.stale_taper_s", 1.5);  // s without vision -> taper
+    this->declare_parameter<double>("leso.b0_auth_full", 0.10);  // b0 at/above: full normal authority
+    this->declare_parameter<double>("leso.b0_auth_floor", 0.15); // far-range authority floor
+    this->declare_parameter<double>("leso.el_term_max", 3.0);    // m/s^2 terminal vertical el term
+    this->declare_parameter<double>("leso.yaw_ff_gain", 1.0);    // scale on x2_az heading feedforward
+    this->declare_parameter<double>("leso.yaw_ff_tau", 0.2);     // s, EMA on the yaw feedforward
+    this->declare_parameter<double>("leso.yaw_ff_max", 3.0);     // rad/s, cap on the yaw feedforward (AirSim: gain 0)
+    // b0 width prior source: FIXED w_guess (default — the estimator's W state
+    // drifts in AirSim monocular runs, e.g. 1.5->2.0 for a 1.2 m balloon, and
+    // L_nom scales N_eff directly) or the live estimator width (radar-locked).
+    this->declare_parameter<bool>("leso.use_estimator_width", false);
+    // LESO LOS measurement source: RAW decoupled pixel angles (default) or the
+    // IMM-UKF's FILTERED relative-state bearing (atan2/asin of r_est — the
+    // same proven frame/pose/measurement chain the baseline guidance uses).
+    // The UKF's IMM likelihoods + 25 px^2 pixel model reject the deployed
+    // detector's 24.7 deg frame jitter that rails a fixed-gain observer; the
+    // LESO then extracts lambda_dot/d-hat (its actual APN value-add) from a
+    // clean bearing stream. AirSim profile sets true.
+    this->declare_parameter<bool>("leso.use_estimator_los", false);
+
     // ---- Radar relay (mid-course guidance before the target enters the camera FOV) --------
     // An external radar tracks BOTH the target and the interceptor and reports each as a
     // world-ENU nav_msgs/Odometry at ~10 Hz with metre-level noise and 50-100 ms latency. The
@@ -402,6 +456,59 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     }
 
     radar_enable_ = this->get_parameter("radar.enable").as_bool();
+    // LESO backend parameters (validated: all finite, N > N_low >= 2, windows ordered)
+    {
+        const std::string backend = this->get_parameter("guidance.backend").as_string();
+        leso_backend_ = (backend == "leso");
+        if (!leso_backend_ && backend != "imm_ukf") {
+            throw std::invalid_argument("guidance.backend must be \"imm_ukf\" or \"leso\"");
+        }
+        leso::LesoParams p;
+        p.wo = this->get_parameter("leso.wo").as_double();
+        p.N = this->get_parameter("leso.N").as_double();
+        p.N_low = this->get_parameter("leso.N_low").as_double();
+        p.N_ldot_lo = this->get_parameter("leso.N_ldot_lo").as_double();
+        p.N_ldot_hi = this->get_parameter("leso.N_ldot_hi").as_double();
+        p.k_nl = this->get_parameter("leso.k_nl").as_double();
+        p.delta_nl = this->get_parameter("leso.delta_nl").as_double();
+        p.d_ff_gain = this->get_parameter("leso.d_ff_gain").as_double();
+        p.b0_ff_gate = this->get_parameter("leso.b0_ff_gate").as_double();
+        p.a_ff_max = this->get_parameter("leso.a_ff_max").as_double();
+        p.a_lat_max = this->get_parameter("leso.a_lat_max").as_double();
+        p.eta_gain_cap = this->get_parameter("leso.eta_gain_cap").as_double();
+        p.eta_atten_lo = this->get_parameter("leso.eta_atten_lo").as_double();
+        p.eta_atten_hi = this->get_parameter("leso.eta_atten_hi").as_double();
+        p.atten_floor = this->get_parameter("leso.atten_floor").as_double();
+        p.x2_deadband = this->get_parameter("leso.x2_deadband").as_double();
+        p.x2_ctrl_tau = this->get_parameter("leso.x2_ctrl_tau").as_double();
+        p.d_max = this->get_parameter("leso.d_max").as_double();
+        p.innov_gate = this->get_parameter("leso.innov_gate").as_double();
+        p.eta_q = this->get_parameter("leso.eta_q").as_double();
+        p.eta_sigma_frac = this->get_parameter("leso.eta_sigma_frac").as_double();
+        p.eta_r_floor = this->get_parameter("leso.eta_r_floor").as_double();
+        p.quarantine_s = std::max(0.0, this->get_parameter("leso.quarantine_s").as_double());
+        p.stale_taper_s = this->get_parameter("leso.stale_taper_s").as_double();
+        p.b0_auth_full = this->get_parameter("leso.b0_auth_full").as_double();
+        p.b0_auth_floor = this->get_parameter("leso.b0_auth_floor").as_double();
+        p.sigma_px = this->get_parameter("perception.bbox_size_std_dev").as_double() > 0.0
+                         ? this->get_parameter("perception.bbox_size_std_dev").as_double() : 2.0;
+        if (!std::isfinite(p.wo) || p.wo < 4.0 || p.wo > 22.0)
+            throw std::invalid_argument("leso.wo must be in [4, 22] (noise-governed cap; see dev plan 4.8)");
+        if (!(std::isfinite(p.N) && std::isfinite(p.N_low) && p.N >= p.N_low && p.N_low >= 2.0))
+            throw std::invalid_argument("leso.N >= leso.N_low >= 2 required");
+        if (!(p.N_ldot_hi > p.N_ldot_lo))
+            throw std::invalid_argument("leso.N_ldot_hi must exceed leso.N_ldot_lo");
+        if (!(p.eta_atten_hi > p.eta_atten_lo))
+            throw std::invalid_argument("leso.eta_atten_hi must exceed leso.eta_atten_lo");
+        p.wo = std::min(p.wo, 22.0);
+        leso_params_ = p;
+        leso_.setParams(p);
+        leso_yaw_ff_gain_ = this->get_parameter("leso.yaw_ff_gain").as_double();
+        leso_yaw_ff_tau_ = std::max(0.0, this->get_parameter("leso.yaw_ff_tau").as_double());
+        leso_yaw_ff_max_ = std::max(0.0, this->get_parameter("leso.yaw_ff_max").as_double());
+        leso_use_width_ = this->get_parameter("leso.use_estimator_width").as_bool();
+        leso_use_est_los_ = this->get_parameter("leso.use_estimator_los").as_bool();
+    }
     radar_topic_target_ = this->get_parameter("radar.topic_target").as_string();
     radar_topic_own_ = this->get_parameter("radar.topic_interceptor").as_string();
     radar_pos_std_ = std::max(0.1, this->get_parameter("radar.pos_std").as_double());
@@ -1110,6 +1217,25 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
         const Eigen::Vector3d los_nav = RelativeIMMUKFEstimator::pixel_to_los_nav(u, v, cam_fx_, cam_fy_, R_b2n, R_b2c_);
         los_az_world = std::atan2(los_nav(1), los_nav(0));
         los_el = std::asin(clamp(los_nav(2), -1.0, 1.0));
+        // LESO vision correction: RAW = the GYRO/GIMBAL-DECOUPLED world LOS at
+        // the exposure epoch (matched pose, ENU: az = atan2(y,x), el = +asin(z)
+        // matches leso:: basis). ESTIMATOR = the IMM-UKF's filtered r_est
+        // bearing (the proven measurement chain; set leso.use_estimator_los)
+        // — one-directional UKF -> LESO, keeps every frame/gimbal convention
+        // identical to the verified baseline.
+        if (leso_backend_) {
+            double lam_az_feed = los_az_world;
+            double lam_el_feed = los_el;
+            if (leso_use_est_los_ && estimator_->initialized) {
+                const Eigen::Vector3d r_f = result.second.segment<3>(0);
+                const double rn = std::max(r_f.norm(), 0.5);
+                lam_az_feed = std::atan2(r_f(1), r_f(0));
+                lam_el_feed = std::asin(clamp(r_f(2) / rn, -1.0, 1.0));
+            }
+            std::lock_guard<std::mutex> ll(leso_mtx_);
+            const double t_state = (last_leso_step_t_ > 0.0) ? last_leso_step_t_ : t_now;
+            leso_.visionUpdate(lam_az_feed, lam_el_feed, s, cam_fx_, t_now, t_state);
+        }
     }
 
     const double yaw = std::atan2(R_b2n(1, 0), R_b2n(0, 0));
@@ -1227,6 +1353,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     Eigen::Quaterniond gimbal_q_now = Eigen::Quaterniond::Identity();
     bool gimbal_rcvd = false;
     Eigen::Vector3d own_vel_now = Eigen::Vector3d::Zero();
+    Eigen::Vector3d a_world_now = Eigen::Vector3d::Zero();
     double t_now = 0.0;
     double sim_start_time = -1.0;
     {
@@ -1236,6 +1363,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         gimbal_q_now = latest_gimbal_q_;
         gimbal_rcvd = gimbal_received_;
         own_vel_now = own_vel_;
+        a_world_now = latest_a_world_;
         t_now = (last_imu_time_ > 0.0) ? last_imu_time_ : now.seconds();
         // Anchor mission-relative time on the first control tick: the controller's jerk/slew/
         // EMA states and the observability DITHER (sin(2*pi*f*t)) all need a running t.
@@ -1528,12 +1656,62 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             (now.seconds() - t_radar) < radar_timeout_ &&
             r_radar.norm() < dither_radar_range_;
     }
+    // ---- LESO backend step (guidance.backend = "leso") ---------------------------
+    // Predict at the control rate with the measured ownship world accel; the
+    // width prior L_nom is the estimator's LIVE W state (b0 = s/x(9) => N_eff
+    // = N exactly and zero dither leak into x3; a wrong constant prior scales
+    // N_eff by L_nom/W_true). Locks: sequential scoped (odom already released,
+    // estimator released, then leso) — no nesting inversion with the bbox path
+    // (estimator -> leso).
+    LesoInput leso_in;
+    if (leso_backend_) {
+        double L_nom = w_guess_;
+        if (leso_use_width_) {
+            std::lock_guard<std::mutex> elock(estimator_mtx_);
+            if (estimator_ && estimator_->initialized) {
+                L_nom = clamp(estimator_->imm_ukf->x(9), 0.3, 5.0);
+            }
+        }
+        std::lock_guard<std::mutex> ll(leso_mtx_);
+        if (leso_.initialized()) {
+            const double dt_leso = clamp(
+                (last_leso_step_t_ > 0.0) ? t_now - last_leso_step_t_ : 1.0 / control_rate_,
+                0.001, 0.05);
+            last_leso_step_t_ = t_now;
+            const leso::LesoOutput lout = leso_.step(t_now, dt_leso, a_world_now, L_nom);
+            if (lout.valid) {
+                leso_in.active = true;
+                leso_in.a_az = lout.a_az;
+                leso_in.a_el = lout.a_el;
+                // Yaw-lock feedforward shaping: EMA + cap. RAW x2 into omega_z
+                // with AirSim-grade detector noise slams the boresight around
+                // (observed camera_error 25-75 deg, target loss at 7.5 m).
+                double ff = leso_yaw_ff_gain_ * lout.yaw_rate_ff;
+                if (leso_yaw_ff_tau_ > 1e-6) {
+                    const double a_ff = clamp(dt_leso / leso_yaw_ff_tau_, 0.0, 1.0);
+                    leso_yaw_ff_ema_ += a_ff * (ff - leso_yaw_ff_ema_);
+                    ff = leso_yaw_ff_ema_;
+                } else {
+                    leso_yaw_ff_ema_ = ff;
+                }
+                leso_in.yaw_rate_ff = clamp(ff, -leso_yaw_ff_max_, leso_yaw_ff_max_);
+                leso_in.el_term_max = leso_el_term_max_;
+                RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS * 2,
+                    "[LESO] az=%.3f el=%.3f x2=[%+.3f %+.3f] d=[%+.2f %+.2f] eta=%.2f b0=%.3f "
+                    "a=[%+.1f %+.1f] att=%.2f L_nom=%.2f",
+                    lout.lam_az, lout.lam_el, lout.lam_az_dot, lout.lam_el_dot,
+                    lout.d_az, lout.d_el, lout.eta, lout.b0, lout.a_az, lout.a_el,
+                    lout.att, L_nom);
+            }
+        }
+    }
+
     const auto ctrl = controller_->compute_control(R_b2n, az_bore, los_az, cache.r_est, cache.v_est,
                                                    cache.los_el, t_rel, axial_speed,
                                                    cache.bbox_size, v_z, cache.target_speed,
                                                    cache.los_rate, cache.a_own, boresight_el_meas,
                                                    (radar_enable_ && radar_has_rel_ && !vision_delivering(now.seconds())),
-                                                   dither_radar_close);
+                                                   dither_radar_close, leso_in);
     {   // TEMP bench-debug (remove): dump guidance drivers during the rig sweep
         static double last_dbg = -1.0;
         if (t_rel - last_dbg > 0.5 || last_dbg < 0.0) {
@@ -1620,6 +1798,12 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         reset_estimator();
         reset_control_cache();
         if (controller_) controller_->reset_dynamic_state();
+        {
+            std::lock_guard<std::mutex> ll(leso_mtx_);
+            leso_.reset(this->get_clock()->now().seconds());
+            last_leso_step_t_ = -1.0;
+        }
+        leso_yaw_ff_ema_ = 0.0;
         vision_locked_ = !radar_enable_;
         vision_frames_ = 0;
         last_vision_time_ = -1.0;
@@ -1751,6 +1935,7 @@ void InterceptorNodeRelativeIMMUKF::imu_callback(const sensor_msgs::msg::Imu::Sh
                                      msg->linear_acceleration.y - imu_bias_(1),
                                      msg->linear_acceleration.z - imu_bias_(2));
         const Eigen::Vector3d a_world = latest_R_b2n_ * f_body - Eigen::Vector3d(0.0, 0.0, g_);
+        latest_a_world_ = a_world;   // LESO a_M_perp source (same quantity as dv_own)
         dv_own_accum_ += a_world * dt;
         own_vel_ += a_world * dt;   // always-on ownship vel (world) for vertical damping
         // Brake-scoped ownship velocity (capture hold only): seeded from the last good

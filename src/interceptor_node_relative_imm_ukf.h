@@ -37,6 +37,7 @@
 #include "imu_strapdown.h"
 #include "relative_imm_ukf.h"
 #include "advanced_hybrid_controller.h"
+#include "leso_guidance.h"
 
 class InterceptorNodeRelativeIMMUKF : public rclcpp::Node {
 public:
@@ -179,6 +180,28 @@ private:
 
     std::unique_ptr<AdvancedHybridController> controller_;
 
+    // ---- LESO guidance backend (guidance.backend = "leso") -------------------
+    // Angle-space LOS filter + per-channel 3rd-order multi-rate LESO
+    // (leso_guidance.h; Python mirror of record: prototype/leso_core.py).
+    // Replaces ONLY the lateral law (+ bounded terminal vertical term + yaw
+    // feedforward) through AdvancedHybridController's LesoInput; the IMM-UKF
+    // keeps running for every range-keyed gate (capture/coast/reopen/tilt
+    // relax), the width prior (b0 = s/x(9)), and the axial chain inputs.
+    // leso_mtx_ is taken INSIDE estimator_mtx_ (bbox path) and standalone in
+    // the control timer — never the reverse.
+    bool leso_backend_ = false;
+    leso::LesoParams leso_params_;
+    leso::LesoStack leso_{leso_params_};
+    std::mutex leso_mtx_;
+    double last_leso_step_t_ = -1.0;
+    double leso_yaw_ff_gain_ = 1.0;    // scale on x2_az heading feedforward
+    double leso_yaw_ff_tau_ = 0.2;     // s, EMA on the yaw feedforward
+    double leso_yaw_ff_max_ = 0.5;     // rad/s, cap on the yaw feedforward
+    double leso_yaw_ff_ema_ = 0.0;
+    bool leso_use_width_ = false;      // b0 prior from estimator x(9) vs fixed w_guess
+    bool leso_use_est_los_ = false;    // LESO lambda from IMM-UKF r_est vs raw pixel angles
+    double leso_el_term_max_ = 3.0;    // m/s^2 terminal vertical el-term cap
+
     // ---- ROS interfaces ----------------------------------------------------------------------
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_sub_;
     rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr tracker_trigger_sub_;
@@ -301,6 +324,7 @@ private:
     Eigen::Vector3d imu_bias_ = Eigen::Vector3d::Zero();           // accel bias (body frame)
     Eigen::Vector3d dv_own_accum_ = Eigen::Vector3d::Zero();       // ∫(R(f-b)-g)dt since last cam frame
     Eigen::Vector3d last_dv_own_ = Eigen::Vector3d::Zero();        // last drained camera window
+    Eigen::Vector3d latest_a_world_ = Eigen::Vector3d::Zero();     // latest gravity-corrected world accel (LESO a_M⊥ source)
     // Output smoothing of the estimator's RELATIVE velocity (Fix B): EMA before it drives guidance.
     Eigen::Vector3d target_vel_smoothed_ = Eigen::Vector3d::Zero();
     bool has_target_vel_smoothed_ = false;
