@@ -5,7 +5,8 @@ MISSION → OFFBOARD → 电机响应,记录**加速度需求**(/fpv/control_com
 **真实油门输出**(推力模型镜像 + /fpv/motor_rpm)。
 
 配套脚本(本目录,直接 python3 运行,无需构建):
-- `fake_bbox_publisher.py` — 替代 airsim_tracker:FOV 中心假目标(bbox+tracker_state+LOS)
+- `fake_bbox_publisher.py` — 替代 airsim_tracker:FOV 中心假目标(bbox+tracker_state;云台瞄准用的
+  视线自 2026-11-30 由桥从框中心自己推,不再有 /fpv/target_los)
 - `bench_mission_recorder.py` — 全数据面记录 + 发射画像报告
 - `raw_keepalive.py` — **未标定 demand-only 必开**:转发控制命令到 control_command_raw
   (体速率直通、油门固定 0=怠速), 维持 0x20 流新鲜;否则未标定下 OFFBOARD 授予后
@@ -66,6 +67,10 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/fake_bbox_publisher.py
 - 默认等 arm 边沿 ON 再发布;预检可加 `--always-on`
 - 假目标几何:bbox 80 px @ fx≈1057、w_guess 1.0 → r_est≈13.2 m,画面中心(=云台指向);
   调 `--bbox-width`(px)改变估计距离
+- 桥的 MISSION 云台环也从这个框的中心推视线,用的是**桥自己**的 camera 段
+  (`custom_link_parameters.yaml`:真机相机 960×960,主点 480/480),与拦截器那份
+  (1536×960 @ 72°,主点 768/480)不同:默认假目标 (768,480) 对拦截器是画面中心,对桥是
+  偏航 −14.7°、俯仰 0。C20S 只有俯仰轴,不受影响;带偏航轴的云台先把两份 camera 段改成一致。
 - 若曾在 fake 启动前已解锁:重新上锁→解锁产生新 ON 边沿,或用 `--always-on`
 
 ## 5. 启动记录器(终端 D)+ 未标定 keepalive(终端 E,demand-only 必须)

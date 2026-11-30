@@ -2,12 +2,11 @@
 """假视觉目标发布器 —— 真机无桨静态 MISSION 测试专用 (替代 airsim_tracker)。
 
 在 /fpv/gimbal (桥的云台融合位姿) 驱动下, 发布一个保持在相机 FOV 中心附近的
-假 bbox 检测 + tracker 状态 + 云台瞄准 LOS, 使 drone_interceptor 与
-custom_link_bridge 的完整视觉链路在没有任何相机/检测器的情况下运转:
+假 bbox 检测 + tracker 状态, 使 drone_interceptor 与 custom_link_bridge 的完整视觉链路在
+没有任何相机/检测器的情况下运转 (云台瞄准用的视线由桥从框中心自己推, 2026-11-30 起):
 
   /fpv/target_bbox   vision_msgs/Detection2D  检测框 (像素, 中心 = 图像中心 + 偏移)
   /fpv/tracker_state std_msgs/Int8            0 检测中 / 1 发现 / 2 跟踪 / 3 丢失
-  /fpv/target_los    geometry_msgs/TwistStamped  云台瞄准 LOS (默认指向画面中心)
   (订阅) /fpv/gimbal  sensor_msgs/Imu          发布节拍 + 时间戳来源
   (订阅) /fpv/tracker_trigger std_msgs/Header  ON 启动 / OFF 停止 / DISMISS 忽略
                                                (与真 tracker 的起桨边沿语义一致)
@@ -18,6 +17,12 @@ camera_pose_history.h at()):
     stamp, 保证估计器 gimbal_history_ 精确匹配 (或落入 <=50 ms 的零阶保持窗)。
   * bbox 中心是绝对像素坐标 (估计器自己减主点); 尺寸取 width (size_x) 供单目测距
     r = focal * w_guess / size_x, 默认 80 px @ fx~1057, w_guess 1.0 -> r~13.2 m。
+  * 两个消费者各按自己的 camera 段减主点: drone_interceptor (relative_imm_ukf_params.yaml:
+    1536x960 @ 72°, 主点 768/480) 和, 自 2026-11-30, 桥的 MISSION 云台环 (apm_bridge README
+    "Target box and line of sight"; custom_link_parameters.yaml 的 camera 段是真机相机
+    960x960, 主点 480/480)。--image-width/height 的默认值取拦截器那份; 两份 camera 段不同时,
+    默认的"画面中心"目标对桥是偏航 -14.7° 的视线 —— C20S 只有俯仰轴 (俯仰仍是 0), 不受影响;
+    带偏航轴的云台先把两份 camera 段改成一致。
   * frame_id 非空 = 有效检测 (空串 = 丢失)。
 
 用法 (先 source ROS + 工作区):
@@ -27,14 +32,12 @@ camera_pose_history.h at()):
 """
 
 import argparse
-import math
 import sys
 import time
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from geometry_msgs.msg import TwistStamped
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Header, Int8
 from vision_msgs.msg import BoundingBox2D, Detection2D
@@ -61,7 +64,6 @@ class FakeBboxPublisher(Node):
         qos_be = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.detection_pub = self.create_publisher(Detection2D, "/fpv/target_bbox", 10)
         self.state_pub = self.create_publisher(Int8, "/fpv/tracker_state", 10)
-        self.los_pub = self.create_publisher(TwistStamped, "/fpv/target_los", 10)
         self.gimbal_sub = self.create_subscription(Imu, "/fpv/gimbal", self.gimbal_cb, qos_be)
         self.trigger_sub = self.create_subscription(
             Header, "/fpv/tracker_trigger", self.trigger_cb, 10)
@@ -121,18 +123,6 @@ class FakeBboxPublisher(Node):
         det.bbox.size_y = float(self.args.bbox_height)
         self.detection_pub.publish(det)
 
-        # --- 云台瞄准 LOS: 画面中心 (与 bbox 偏移一致时才非零) ---
-        los = TwistStamped()
-        los.header.stamp = msg.header.stamp
-        if self.args.offset_x == 0.0 and self.args.offset_y == 0.0:
-            los.header.frame_id = "camera_flu"
-        else:
-            # 简针孔换算; 云台瞄准仅在有偏移时使用, 默认 0 保持画面中心
-            los.header.frame_id = "camera_flu"
-            los.twist.linear.z = math.atan2(self.args.offset_x, self.args.focal)
-            los.twist.linear.y = math.atan2(-self.args.offset_y, self.args.focal)
-        self.los_pub.publish(los)
-
         self.last_pub_mono = now
         self.last_pub_stamp = stamp
         self.pub_count += 1
@@ -176,8 +166,6 @@ def main():
                         help="目标相对图像中心的垂直偏移 (px, +下)")
     parser.add_argument("--image-width", type=int, default=1536, help="相机图像宽 (px)")
     parser.add_argument("--image-height", type=int, default=960, help="相机图像高 (px)")
-    parser.add_argument("--focal", type=float, default=1057.3,
-                        help="焦距 (px, 仅用于偏移时的 LOS 角换算)")
     parser.add_argument("--lock-delay", type=float, default=0.5,
                         help="ON 到 tracker_state=2(Tracking) 的延迟 (s)")
     parser.add_argument("--always-on", action="store_true",

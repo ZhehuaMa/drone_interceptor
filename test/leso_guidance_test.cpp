@@ -173,6 +173,58 @@ static void test_zoh_noise_bounded() {
     std::printf("  [info] noise: |x2| p95=%.4f max=%.4f\n", p95, x2s.back());
 }
 
+// REGRESSION (2026-11-25): measurements that arrive AFTER their epoch. The real bbox
+// arrives ~87 ms after exposure (50 ms in the ROS harness); every earlier test used
+// lag = 0. With the former correction (innovation vs a first-order retrodiction, gains
+// added to the CURRENT state) the innovation decay factor became 1-k1-k2*T+k2*lag ~ 1 at
+// 87 ms and x2 was garbage (AirSim recording replay: x2 error rms 0.70 rad/s for a true
+// LOS rate of 0.03-0.06). The observer must process the measurement at its own epoch.
+static void test_delayed_measurement() {
+    struct Case { const char* name; double latency; double u; double settle_err; };
+    // u = b0*a_M_perp: a constant ownship lateral-accel input (the true lam_ddot is -u)
+    const Case cases[] = {
+        {"latency 87 ms, no input", 0.087, 0.0, 0.030},
+        {"latency 50 ms, no input", 0.050, 0.0, 0.025},
+        {"latency 120 ms, no input", 0.120, 0.0, 0.045},
+        // bounded input: 12 s only (lamdot stays within +-2.4 rad/s)
+        {"latency 87 ms + ownship input", 0.087, 0.2, 0.030},
+    };
+    for (const Case& c : cases) {
+        MultiRateLESO3 ch;
+        const double dt = 0.01, Tv = 1.0 / 30.0;
+        // truth: lam(t) = 0.4*sin(0.8 t) + 0.1 t  -  0.5*u*t^2 ; lamdot = 0.32 cos(0.8t) + 0.1 - u t
+        auto lam = [&](double t) { return 0.4 * std::sin(0.8 * t) + 0.1 * t - 0.5 * c.u * t * t; };
+        auto lamd = [&](double t) { return 0.32 * std::cos(0.8 * t) + 0.1 - c.u * t; };
+        ch.reset(lam(0.0), 0.0);
+        double t = 0.0, next_meas = Tv, next_arr = Tv + c.latency;
+        double se = 0.0, se1 = 0.0;
+        int n = 0, rejected_before = 0;
+        const int kmax = (c.u != 0.0) ? 1200 : 6000;   // 12 s with an input, else 60 s
+        const int k_settle = (c.u != 0.0) ? 300 : 1500;
+        for (int k = 0; k < kmax; ++k) {
+            t += dt;
+            while (t >= next_arr - 1e-9) {             // the control tick has reached the arrival time
+                const bool ok = ch.visionUpdate(lam(next_meas), next_meas, t);
+                if (!ok) ++rejected_before;
+                next_meas += Tv;
+                next_arr += Tv;
+            }
+            ch.step(dt, t, 1.0, c.u);                  // b0 = 1 -> input u
+            if (k > k_settle) {
+                se += std::pow(ch.lamDot() - lamd(t), 2);
+                se1 += std::pow(ch.lam() - lam(t), 2);
+                ++n;
+            }
+        }
+        const double rmse = std::sqrt(se / n), rmse1 = std::sqrt(se1 / n);
+        std::printf("  [info] delayed-measurement %-30s x2 rmse=%.4f rad/s  x1 rmse=%.2f mrad  rejected=%d\n",
+                    c.name, rmse, rmse1 * 1e3, rejected_before);
+        CHECK(rmse < c.settle_err, "x2 tracks lam_dot with a delayed measurement stream");
+        CHECK(rmse1 < 2e-3, "x1 tracks lam with a delayed measurement stream");
+        CHECK(rejected_before == 0, "no gate rejections on a clean delayed stream");
+    }
+}
+
 static void test_eta_filter() {
     // Constant-V closing: R = 60 - 8 t down to 10 m, W = 1.5, fx = 1057.
     // The eta^2 predict keeps the mid-course lag small; check the error at
@@ -234,7 +286,7 @@ static void test_stack_end_to_end() {
     for (int k = 0; k < 4000 && R > 2.0; ++k) {
         const double tgt_az = 0.15 * std::sin(0.6 * (t - 1.0));   // ~5 m/s lateral at 40 m
         st.visionUpdate(tgt_az, 0.0, fx * W / R, fx, t, t);
-        const leso::LesoOutput out = st.step(t, 0.01, Eigen::Vector3d::Zero(), W);
+        const leso::LesoOutput out = st.step(t, 0.01, Eigen::Vector3d::Zero(), W, 20.0, 15.0 * (R0 - R) / std::max(R0 - R, 1.0) + 15.0);
         if (k > 300 && out.valid) {
             // PN polarity: a_az opposes the CURRENT lam_dot sign (lead to null it)
             CHECK(out.a_az * out.lam_az_dot <= 1e-6 ||
@@ -253,6 +305,7 @@ int main() {
     test_observer_tracking();
     test_zoh_noise_bounded();
     test_eta_filter();
+    test_delayed_measurement();
     test_dropout_and_gate();
     test_stack_end_to_end();
     if (g_failures == 0) {
