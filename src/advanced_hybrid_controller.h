@@ -84,6 +84,29 @@ struct LesoInput {
     double a_el = 0.0;          // m/s^2, along +e_el (signed, pre-attenuated)
     double yaw_rate_ff = 0.0;   // rad/s, world-z rate feedforward (x2_az)
     double el_term_max = 3.0;   // m/s^2, cap on the additive vertical el term
+    // Scale-free terminal (SFT): bypass the r_est-keyed axial chain with the
+    // tau law (a_R_tau) and widen the bearing-only el-term cap. a_az stays on
+    // the ESTIMATOR basis (e_perp_xy) — do NOT move it to the LESO's own
+    // lam_az basis: the lateral and heading channels must share one basis
+    // (2026-11-20 harness: split bases -> roll-rate rail divergence).
+    bool   sft_active = false;
+    double a_R_tau = 0.0;       // m/s^2 axial accel along the LOS (tau law)
+    double vc_own = 0.0;        // m/s MEASURED ownship closing — anchors the
+                                // vertical closure ratio to the REAL axial
+                                // speed (2026-11-20 AirSim: every miss was a
+                                // vertical overfly — the closure cap keyed on
+                                // v_des_eff while the real closure ran 2x)
+    double lam_el = 0.0;        // filtered LOS elevation (SFT vertical law)
+    // Elevation PN as THE vertical law (2026-11-25): a_el is the normal-accel
+    // command along e_el; its vertical component a_el*cos(el) replaces the
+    // cascaded altitude track and its horizontal part -a_el*sin(el) is added
+    // along the LOS, so the vehicle flies the collision course in the vertical
+    // plane. Closed loop on a bearing-only rate with the IMU ownship accel
+    // inside the observer -> robust to the thrust-delivery scale error (AirSim
+    // realises ~0.71x of the commanded collective thrust) and to own-velocity
+    // bias, which the velocity P-law cascade was not (needed climb 9-14 m/s vs
+    // realised 4-9 m/s -> 0.73 m low pass in the first fixed-observer flight).
+    bool   vertical_pn = false;
 };
 
 class AdvancedHybridController {
@@ -149,6 +172,12 @@ public:
     // removed BY arrival. margin <= 0 (default) disables — pure profile tracking as before.
     double terminal_arrival_margin_ = 0.0;
     double terminal_arrival_range_  = 0.0;
+    // Vertical-reachability axial cap, the second of the two arrival laws (compute_control section
+    // A): inside terminal_arrival_range_, cap the closing speed at
+    // arrival_axial_margin_ * max(|v_z_realized|, 2) * r_xy / |dz|, but not below arrival_axial_floor_.
+    // A margin of 0 switches the cap off; the vertical arrival law above is not affected.
+    double arrival_axial_margin_ = 1.15;
+    double arrival_axial_floor_  = 4.0;
     // Speed-scheduled PN + attitude reference slew governor (v_des=20 oscillation fixes).
     double v_pn_ref_ = 1e9;       // cap on v_fwd in PN lateral accel -> bounds effective N*v at high speed
     double max_att_rate_ = 1e9;   // max |d(tilt_fwd)/dt|, |d(tilt_left)/dt| [rad/s] (slew governor)
@@ -194,6 +223,31 @@ public:
     // down-gaze bias): braking harder nose-up than this saturates the servo and drops the
     // boresight below the target. 0 = unlimited.
     double gimbal_nose_up_max_ = 35.0 * M_PI / 180.0;
+    // Field-of-regard limit for a pitch-only gimbal with a body-relative MISSION window
+    // (bridge: gimbal.pitch_mission_max). On the window's lower bound the camera holds a
+    // direction only gimbal_window_min_ above the body nose, so once the nose rises to within
+    // that angle of the target the camera is dragged up with it and the target leaves the
+    // bottom of the image while the tracker still reports a valid LOS (AirSim 2026-11-25:
+    // four engagements lost at 18-52 m with the joint pinned at its 20 deg bound).
+    // 0 disables the limit.
+    double gimbal_window_min_ = 0.0;                  // rad, camera-to-nose angle at the lower window bound
+    double gimbal_window_keep_frac_ = 0.5;            // fraction of the vertical half-FOV kept clear below the boresight
+    // Heading-rate limit (rad/s), 0 = only max_body_rate_. The pitch-only camera yaws with the
+    // body, so the heading channel's P-law turns a bearing error into an image sweep the
+    // tracker must follow; beyond what it can follow the box lags or freezes, the measured
+    // bearing stops converging and the loop runs away (AirSim 2026-11-25: 2 of 30 flights, a
+    // 2-5 deg bearing error at activation grew into a 38-46 deg boresight swing and 57-61
+    // deg of bank; the 24 hits never exceeded 8 deg/s of yaw command).
+    double max_yaw_rate_ = 0.0;
+    // Diagnostics of the last compute_control() call (published by the node).
+    struct LastDebug {
+        double a_fwd = 0.0;         // m/s^2, axial command after the caps and the jerk limit
+        double v_des_eff = 0.0;     // m/s, speed demand after every cap
+        double tilt_fwd_raw = 0.0;  // rad, forward tilt before the FOV / window clamps
+        double tilt_fwd = 0.0;      // rad, final attitude reference (after EMA and slew)
+        double for_excess = 0.0;    // rad, measured target below the gimbal-window keep zone (0 = inside)
+    };
+    LastDebug last_debug_;
     // Terminal authority (maneuvering-target tracking): relax the roll clamp inside terminal_tilt_range_.
     // max_tilt_terminal_rad_ is ALSO the bank used by the turn-radius speed cap in that band, so raising
     // it both permits tighter turns AND raises the close-range speed cap (win-win for terminal maneuverability).
@@ -333,6 +387,14 @@ public:
         terminal_arrival_margin_ = margin;
         terminal_arrival_range_  = range;
     }
+    // Vertical-reachability axial cap of the arrival laws: `margin` scales the realized climb rate
+    // in the cap (0 switches the cap off), `floor` is the closing speed it never goes below.
+    void set_arrival_axial_cap(double margin, double floor) {
+        if (!std::isfinite(margin) || margin < 0 || !std::isfinite(floor) || floor < 0)
+            throw std::invalid_argument("invalid arrival axial cap parameters");
+        arrival_axial_margin_ = margin;
+        arrival_axial_floor_  = floor;
+    }
     // Guidance tuning (operator-facing): axial gain, vertical tracking gain + accel limit, and the
     // lateral observability dither. All independent config params.
     void set_guidance_tuning(double K_fwd, double K_az, double a_z_limit,
@@ -391,6 +453,14 @@ public:
         a_lat_bank_end_ = std::max(a_lat_bank_start_ + 1e-3, end_deg) * M_PI / 180.0;
     }
     void set_gimbal_nose_up_max(double deg) { gimbal_nose_up_max_ = std::max(0.0, deg) * M_PI / 180.0; }
+    // Pitch-only gimbal MISSION window: window_min_deg = 90 - gimbal.pitch_mission_max (the
+    // camera-to-nose angle at the lower bound). keep_frac of the vertical half-FOV is kept
+    // clear between the target and the bottom of the image.
+    void set_max_yaw_rate(double rad_s) { max_yaw_rate_ = std::max(0.0, rad_s); }
+    void set_gimbal_window(double window_min_deg, double keep_frac) {
+        gimbal_window_min_ = std::max(0.0, window_min_deg) * M_PI / 180.0;
+        gimbal_window_keep_frac_ = clamp(keep_frac, 0.05, 1.0);
+    }
 
     // Odometry-free control with optional coordinated terminal speed limits. Inputs:
     //   R_b2n        : measured body->world attitude (rotation matrix). The attitude interface is
@@ -608,7 +678,7 @@ public:
         // geometry instead of the axial channel outrunning the vertical one. Floored at a
         // maneuvering closure (target lateral motion), dies out as dz -> 0, and never engages
         // outside the envelope (launch dash, mid-course) or when the height error is small.
-        if (terminal_arrival_margin_ > 0.0 && terminal_arrival_range_ > 0.0 &&
+        if (arrival_axial_margin_ > 0.0 && terminal_arrival_margin_ > 0.0 && terminal_arrival_range_ > 0.0 &&
             r_norm < terminal_arrival_range_ && std::abs(r_est(2)) > 0.5) {
             const double r_xy_arr = r_est.head<2>().norm();
             if (r_xy_arr > 0.5) {
@@ -618,8 +688,8 @@ public:
                 // envelope at 20 m); 1.0 starved the endgame closure and left ~0.85 m of
                 // horizontal shortfall at the pass.
                 const double v_axial_cap = axial_speed_for_arrival(
-                    std::max(std::abs(v_z), 2.0), r_xy_arr, r_est(2), 1.15);
-                v_des_eff = std::max(std::min(v_des_eff, v_axial_cap), 4.0);
+                    std::max(std::abs(v_z), 2.0), r_xy_arr, r_est(2), arrival_axial_margin_);
+                v_des_eff = std::max(std::min(v_des_eff, v_axial_cap), arrival_axial_floor_);
             }
         }
         // v_fwd_body (= v_closing from v_rel) is under-observable along-LOS until scale converges;
@@ -641,6 +711,11 @@ public:
         } else {
             a_fwd = K_fwd_ * (v_error - std::copysign(axial_deadband_, v_error));
         }
+        if (leso.active && leso.sft_active) {
+            // SFT: the tau law REPLACES the r_est-keyed axial stack — W never
+            // enters the endgame axial channel
+            a_fwd = leso.a_R_tau;
+        }
         if (has_last_ && t > last_t_) {
             const double dt = t - last_t_;
             if (dt > 0.0 && dt < 1.0) {
@@ -651,6 +726,8 @@ public:
         last_axial_accel_ = a_fwd;
         last_t_ = t;
         has_last_ = true;
+        last_debug_.a_fwd = a_fwd;
+        last_debug_.v_des_eff = v_des_eff;
         Eigen::Vector2d a_fwd_world = a_fwd * e_los_xy;
 
         // ---- (B) Decoupled vertical: cascaded velocity-limited altitude track ------------
@@ -675,8 +752,14 @@ public:
         if (visual_speed_gain_ > 0 && bbox_size > 0) {
             // Axial image braking must also slow the climb, or the vehicle reaches the
             // target altitude early and passes above it while still closing horizontally.
+            // KEY (2026-11-20): anchor the ratio to the MEASURED ownship closing
+            // when the LESO provides it — keying on v_des_eff caps vz for a
+            // commanded 11 m/s while the REAL closure runs ~21, so dz lags and
+            // the interceptor overflies by 2-3.5 m (every AirSim miss).
+            const double v_ratio_anchor = (leso.active && leso.vc_own > 1.0)
+                ? leso.vc_own : v_des_eff;
             const double closure_limit = vertical_closure_speed_limit(
-                v_des_eff, r_est.head<2>().norm(), dz_target);
+                v_ratio_anchor, r_est.head<2>().norm(), dz_target);
             v_z_desired = clamp(v_z_desired, -closure_limit, closure_limit);
         }
         // Terminal arrival margin: the two laws above converge the climb gently ONTO the
@@ -708,9 +791,17 @@ public:
         // silently rail the vertical accel to the full-climb side for one tick; the slew state
         // below then walks it back over seconds at a_z_slew_. Hold the last finite command
         // instead (0 before the first tick).
+        // LESO elevation PN as the vertical law (see LesoInput.vertical_pn). The
+        // cascade above still runs so its state stays warm for the hand-back.
+        const bool vertical_pn = leso.active && leso.vertical_pn &&
+                                 std::isfinite(leso.a_el) && std::isfinite(leso.lam_el);
+        double a_z;
+        if (vertical_pn) {
+            a_z = clamp(leso.a_el * std::cos(leso.lam_el), -a_z_limit_, a_z_limit_);
+        } else {
         const double a_z_raw = K_az_ * (v_z_desired - v_z);
-        double a_z = std::isfinite(a_z_raw) ? clamp(a_z_raw, -a_z_limit_, a_z_limit_)
-                                            : (has_last_az_ ? last_a_z_ : 0.0);
+        a_z = std::isfinite(a_z_raw) ? clamp(a_z_raw, -a_z_limit_, a_z_limit_)
+                                     : (has_last_az_ ? last_a_z_ : 0.0);
         // LESO elevation channel: enters as a BOUNDED additive vertical term,
         // ramped in inside the terminal band only (at co-altitude el->0 its
         // vertical part ->0; unblended mid-course use would double-count the
@@ -720,6 +811,7 @@ public:
             a_z = clamp(a_z + el_ramp * clamp(leso.a_el * std::cos(los_el),
                                               -leso.el_term_max, leso.el_term_max),
                         -a_z_limit_, a_z_limit_);
+        }
         }
         // Slew limit |da_z/dt|: the z-estimate can jump O(10 m) in one cycle; ramp a_z instead of
         // stepping it (which would pitch the body over).
@@ -818,6 +910,7 @@ public:
         };
         // fwd-plane tilt (the former theta_cmd).
         double tf = std::atan2(d.head<2>().dot(fwd_h), d(2));
+        last_debug_.tilt_fwd_raw = tf;
         // Nose-up cap from the gimbal's up-travel: the semi-strapdown servo saturates at its
         // mechanical up-travel; braking harder nose-up than that drops the boresight below
         // the target.
@@ -828,6 +921,31 @@ public:
                 tf = tf_min;
             }
         }
+
+        // Field-of-regard limit (pitch-only gimbal with a body-relative MISSION window). The
+        // static cap above is blind to where the target is: with the camera on the window's
+        // lower bound the boresight sits gimbal_window_min_ above the nose, i.e. at elevation
+        // -tf + window_min, so the target stays inside the vertical keep zone only while
+        //     los_el - (-tf + window_min) <= keep   <=>   tf >= window_min - los_el - keep.
+        // Axial braking (nose-up) beyond that pushes the target out of the bottom of the image
+        // while the tracker still reports a valid LOS. A target high above the horizon makes
+        // the bound negative and the limit vanishes.
+        double for_excess = 0.0;
+        if (has_gimbal_ && enable_fov_clamp_ && !target_behind && gimbal_window_min_ > 0.0) {
+            const double keep = fov_half_v_ * gimbal_window_keep_frac_;
+            const double tf_lo_window = gimbal_window_min_ - los_el - keep;
+            if (tf < tf_lo_window) {
+                d = rotate_about_left(d, tf_lo_window - tf);
+                tf = tf_lo_window;
+            }
+            // Diagnostic, independent of the attitude estimate (an attitude bias flies the real
+            // nose higher than commanded and this limit cannot see it): how far the target
+            // already is below the keep zone of the measured boresight.
+            if (std::isfinite(boresight_el_meas)) {
+                for_excess = std::max(0.0, (boresight_el_meas - los_el) - keep);
+            }
+        }
+        last_debug_.for_excess = for_excess;
 
         if (enable_fov_clamp_ && has_gimbal_ && !target_behind) {
             // Semi-strapdown gimbal: the boresight is decoupled from body pitch (the gimbal
@@ -934,7 +1052,6 @@ public:
             tilt_fwd = last_tilt_fwd_f_;
             tilt_left = last_tilt_left_f_;
         }
-
         // ---- Attitude reference EMA low-pass ------------------------------------------------
         // Suppress camera-rate content / roll limit-cycle before the rate law. An EMA (vs the slew
         // governor below) is the right tool for a steady oscillation: it attenuates high-freq tilt
@@ -971,6 +1088,7 @@ public:
         last_att_t_     = t;
         has_last_att_   = true;
 
+        last_debug_.tilt_fwd = tilt_fwd;
         const double tilt_mag = std::hypot(tilt_fwd, tilt_left);
         const Eigen::Vector2d s_az = (tilt_mag > 1e-9)
             ? ((tilt_fwd * fwd_h + tilt_left * left_h) / tilt_mag)
@@ -1015,9 +1133,10 @@ public:
                                                 std::max(std::cos(max_tilt_rad + 0.2), 0.25));
         const double throttle = clamp((a_z + g) / cos_tilt_actual, 2.0, 50.0);
 
+        const double yaw_lim = (max_yaw_rate_ > 0.0) ? std::min(max_body_rate_, max_yaw_rate_) : max_body_rate_;
         return {throttle,
                 clamp(omega_body(0), -max_body_rate_, max_body_rate_),
                 clamp(omega_body(1), -max_body_rate_, max_body_rate_),
-                clamp(omega_body(2), -max_body_rate_, max_body_rate_)};
+                clamp(omega_body(2), -yaw_lim, yaw_lim)};
     }
 };

@@ -37,10 +37,9 @@ interceptor_node_relative_imm_ukf:
       eta_gain_cap: 2.5
       atten_floor: 0.4
       d_ff_gain: 0.0
-      b0_auth_full: 0.10
-      b0_auth_floor: 0.15
+      att_eta_on: 0.5          # 1/s: normal-channel authority ramps 0.15 -> 1 as the
+      att_eta_tau: 0.5         #   EMA'd optical expansion rises to this (scale-free)
       el_term_max: 3.0
-      use_estimator_width: true
 
     # Accelerometer bias in body frame, subtracted before the strapdown preintegration
     # (dv_own = ∫(R·(f_imu − bias) − g)dt). The ROS2 Python sim harness publishes a bias-free
@@ -56,7 +55,13 @@ interceptor_node_relative_imm_ukf:
     topics:
       imu: "/mavros/imu/data"
       bbox: "/fpv/target_bbox"
-      gimbal: "/fpv/gimbal"  # sensor_msgs/Imu, camera FLU -> world ENU orientation
+      # sensor_msgs/Imu, camera FLU -> world ENU orientation. Every box is de-rotated with this
+      # stream at the box's stamp (no tracker publishes a camera pose with its boxes).
+      gimbal: "/fpv/gimbal"
+      # Simulator only (apm_bridge 0x17): a rotation the simulator applied to the body in one
+      # step without a gyro signal. Applied once to the node's strapdown attitude during a
+      # mission. Nothing publishes it on hardware or in the ROS harness.
+      attitude_increment: "/fpv/attitude_increment"
       # ODOMETRY-FREE: the node no longer subscribes to any odometry. Ego-motion comes solely
       # from the IMU (orientation + preintegrated accel); the estimator state is fully relative.
       # Launch trigger: Header.frame_id is MISSION or OFF.
@@ -108,6 +113,12 @@ interceptor_node_relative_imm_ukf:
       rate: 100.0          # Control loop rate in Hz
       rate_tc: 0.02       # First-order response time constant for body rates
       rate_control_attenuation: false
+      # Launcher hand-over (s): body-rate commands are held at zero for the delay after mission
+      # start, then ramped in over the ramp time. A full-rate pitch-over while the vehicle is still
+      # on the launch tray tips it into the tray (AirSim: the FC attitude then misses 10-25 deg for
+      # the rest of the flight). Both 0 = off; the AirSim LESO profile sets 0.15 / 0.25.
+      launch_rate_delay_s: 0.0
+      launch_rate_ramp_s: 0.0
 
     # Camera Intrinsic parameters
     camera:
@@ -169,6 +180,20 @@ interceptor_node_relative_imm_ukf:
       # a 5 deg margin): braking harder nose-up saturates the servo and drops the boresight
       # below the target. 0 = unlimited.
       gimbal_nose_up_max_deg: 35.0
+      # Pitch-only gimbal MISSION window (bridge gimbal.pitch_mission_max): on the window's
+      # lower bound the camera holds a direction only (90 - pitch_mission_max) above the body
+      # nose (20 deg for the C20S profile). Nose-up - axial braking - is then limited so the
+      # target stays at least gimbal_window_keep_frac of the vertical half-FOV inside the
+      # bottom edge of the image; higher targets make the limit vanish. 0 = off.
+      # 20 = the real C20S bridge profile (pitch_mission_max 70), the same value the
+      # AirSim LESO profile flies with (acceptance batches 2026-11-26: 21/24, no
+      # window-type failure). Enabled for real hardware on 2026-11-26 (user decision).
+      # The ROS harness loads this file too; it models the same controller limit.
+      gimbal_window_min_deg: 20.0
+      gimbal_window_keep_frac: 0.5
+      # Heading-rate limit (rad/s): a bearing error becomes an image sweep on a pitch-only camera;
+      # faster than the tracker follows, the box lags and the heading loop runs away. 0 = off.
+      max_yaw_rate: 0.0
       # FOV keep-in-frame guard
       # Gimbal altitude corrections only reinforce the target's relative-height direction:
       # an upper target below the boresight cannot override a ground-launch climb with descent.
@@ -226,12 +251,15 @@ interceptor_node_relative_imm_ukf:
       #      height error is removed BY arrival (the proportional dz law and the
       #      simultaneous-arrival profile cap leave no margin for vertical tracking lag —
       #      from-below engagements arrived systematically ~1 m low);
-      #  (2) axial: cap the closing speed at 1.15 * |v_z_realized| * r_xy / |dz| so the
+      #  (2) axial: cap the closing speed at arrival_axial_margin * max(|v_z|, 2 m/s) * r_xy / |dz| so the
       #      horizontal channel cannot outrun the climb the airframe is actually delivering
       #      (deep far-side launches at 14-17 m/s still passed 2 m low with (1) alone);
-      #      floored at 4 m/s, dies out as dz -> 0. margin = 0 disables both.
+      #      floored at arrival_axial_floor, dies out as dz -> 0. terminal_arrival_margin = 0
+      #      disables both laws; arrival_axial_margin = 0 disables only this cap.
       terminal_arrival_margin: 1.4   # was 1.4;  x, arrival vertical-speed margin over dz/t_go
       terminal_arrival_range: 35.0   # m, engagement radius of the arrival laws
+      arrival_axial_margin: 0.0   # 1.15     # x, axial cap = margin * max(|v_z|, 2 m/s) * r_xy / |dz|; 0 = cap off
+      arrival_axial_floor: 4.0    # m/s, the axial cap never slows the closure below this
       visual_speed_gain: 600.0    # px*m/s; 0 disables, otherwise image cap = max(floor, gain/bbox_size).
                                   # Calibrated at 1536x960, horizontal FOV 72 deg.
                                   # Also bounds vertical closure by axial speed * abs(dz)/horizontal range.

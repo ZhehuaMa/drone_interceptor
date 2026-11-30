@@ -52,7 +52,9 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
 - **Control output**: `quadrotor_msgs::ControlCommand` — `collective_thrust` + body rates `[omega_x, omega_y, omega_z]`
 - **Thread safety**: `std::mutex`
 - **Topics** (all names overridable via `topics.*` params): imu=`/mavros/imu/data`, bbox=`/fpv/target_bbox`,
-  gimbal=`/fpv/gimbal`, mission_launch=`/fpv/tracker_trigger`, mission=`/fpv/mission_start`,
+  gimbal=`/fpv/gimbal` (every box is de-rotated with this stream at the box's stamp: no tracker
+  publishes a camera pose with its boxes), attitude_increment=`/fpv/attitude_increment`
+  (simulator only, see Pitfalls), mission_launch=`/fpv/tracker_trigger`, mission=`/fpv/mission_start`,
   control=`/fpv/control_command`, mission_state=`/fpv/mission_state`
 
 ### Radar relay mid-course guidance
@@ -125,6 +127,42 @@ target before the target is inside the camera FOV, then hands over to vision.
   `/fpv/radar_state` (`std_msgs/Int8`, same encoding as `/fpv/tracker_state`) which `apm_bridge`
   uses to allow the MISSION trigger on a radar lock alone.
 
+### LESO guidance backend (optional, `guidance.backend: leso`)
+
+Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parallel
+(range-keyed gates, width, delay-compensated cache). Design record and verification:
+`doc/leso_dev_plan.md` (read "P6" and "P7" first), `doc/leso.md` for the original scheme.
+
+- `src/leso_guidance.h`: `MultiRateLESO3` (3rd-order LESO per LOS angle), `EtaFilter`
+  (optical expansion = 1/t_go, W-free), `LesoStack` (laws + guards).
+- Measurement: the IMM-UKF bearing of the bbox (equals the raw pixel x camera-pose LOS to
+  <0.2 mrad). ENU basis, `lam_az = atan2(y,x)`, `lam_el = +asin(z)` — the doc's NED basis
+  mirrors the elevation channel if copied verbatim.
+- Observer: IMU-rate pure predict + pole-matched ONE-SHOT correction **at the measurement
+  epoch**, then re-propagation to now with the stored ownship-accel inputs (state history
+  ring). The bbox lands ~87 ms after exposure (50 ms in the ROS harness); taking the
+  innovation against a retrodicted state but correcting the current one made the observer
+  unstable (x2 error 0.7 rad/s for a true 0.03). `test_delayed_measurement` guards it.
+- Lateral law `a = N*Vc_own*lamdot` (ownship closing speed — no vision scale); vertical law
+  = elevation PN (`leso.vertical_pn`). `a_az` is applied on the ESTIMATOR basis
+  (`e_perp_xy`): lateral and heading must share one basis.
+- Injection into `AdvancedHybridController::compute_control` through `LesoInput` (last
+  argument, default-constructed = legacy path untouched).
+- Gimbal MISSION window (`controller.gimbal_window_min_deg` = 90 - bridge
+  `gimbal.pitch_mission_max`, 0 = off; AirSim profile 20): the pitch-only camera cannot
+  point below nose + 20 deg, so the controller limits nose-up (axial braking) to
+  `tf >= window - los_el - keep` (`set_gimbal_window`, `doc/leso_dev_plan.md` "P7 续 2").
+  Without it a braking pull-up at 18-52 m dragged the camera off the balloon in 4 of 30
+  flights. `last_debug_` exposes a_fwd / v_des_eff / tilt references / `for_excess`
+  (d69-73 of the debug stream).
+- Node plumbing: `leso.*` parameters -> `leso::LesoParams` -> `leso_.setParams(p)`, which
+  MUST run after every `p.*` assignment. **`declare_parameter` defaults override the struct
+  defaults** whenever a profile omits a key — keep them equal
+  (`test/leso_params_consistency_test.py`, static). `[LESO-CFG]` in the node log is the
+  effective configuration; `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
+- AirSim profile lives in `betaflight/src/test/sitl/airsim_intercept_mission.py`
+  (`apply_interceptor_profile`, plus `--param k=v` overrides).
+
 ## Build
 
 ```bash
@@ -176,3 +214,129 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
   (1536x960 / 72°) — a focal error corrupts both the handover width and the terminal
   monocular range. Align them before any AirSim run.
 - `Eigen` is not declared in `package.xml` — rosdep won't install it; manual system install required
+- AirSim LESO facts (2026-11-25 recordings): the FC accel-fused attitude is 5-9 deg nose-up
+  during the dive, so run `estimation.gyro_attitude_during_mission: true` for strapdown;
+  the balloon's bbox centre is ~0.40 m above the pawn origin the mission scores (camera
+  0.3 m fwd / 0.2 m up) -> `leso.aim_drop_m` 0.20; the raw body-up specific force is only
+  ~0.71x of the commanded collective thrust, which is AirSim's axial aerodynamic drag (the
+  `motor_parameters` chain itself delivers 1:1); the mission samples truth at ~15 Hz, so the
+  scored distance overstates the closest approach by 0.1-0.5 m at 20-25 m/s (report also
+  carries `closest_distance_interp_m`).
+- Never run `run_scenario.sh`, `colcon build`, or edit the mission script while an AirSim
+  batch is in flight: the harness pkills every interceptor node, a rebuild swaps the binary
+  under the running batch, and the mission script is re-read per flight.
+- Acceptance-scenario launch timing is fixed (user decision 2026-11-26): first command = full
+  pitch-over rate, launcher released on it. Keep `control.launch_rate_delay_s` /
+  `launch_rate_ramp_s` and the mission script's `--launcher-release-delay` at 0 in the AirSim
+  profile. Launch-phase attitude failures (FC attitude 8-52 deg off for the rest of the
+  flight) come from the simulator side of the chain, not from the timing: diagnose with
+  `tools/airsim_diag/launch_health.py` and `gyro_holds.py`, fix in the simulator/FC, never by
+  re-timing the launch.
+- UE memory: the off-screen editor grows ~50 GB over a day; restart it (with the ABSOLUTE
+  path to Blocks.uproject) before long batches, or balloon staging starts failing.
+- The SITL controller's gyro standing still while the body turns (the "launch jam", solved
+  2026-11-27): not the simulator - its frames carried the right twist throughout - but the
+  simulator controller's scheduler starving its gyro, filtering and PID tasks for 30-800 ms
+  after one scheduler pass that took more than about two gyro periods (the motors hold
+  their last outputs, every other task keeps running). Dozens of times per flight, fatal when
+  one hit the launch. Fixed by the gap guard in `betaflight/src/main/scheduler/scheduler.c`,
+  a fallback that only acts when the realtime tasks are a period late (simulator builds
+  only; the earlier 8-46 deg launch attitude errors were this too). If it recurs:
+  `tools/airsim_diag/gyro_holds.py <run>` lists the holds, and with `SITL_SCHED_TRACE=5` in
+  the batch's environment `tools/airsim_diag/sched_trace.py <run>` shows the controller's own
+  traces, each checked against its reported gyro; `SITL_SCHED_GUARD=0` reproduces the old
+  behaviour (the controller writes both settings into sitl.log). The simulator attitude increments (next
+  bullet) never fired for it: in 120 acceptance flights the plugin's twist never lagged its
+  attitude in the launch window.
+- Simulator attitude increments (2026-11-26): when the simulator moves the body without a
+  twist (a kinematics lock or a teleport; so far only when injected) the AirSim plugin sends
+  a DATED rotation and the controller inserts it into its attitude at that time (its `att_us`). This node must
+  do the same in its strapdown attitude: `AttitudeIncrementInserter`
+  (`src/attitude_increment_inserter.h`) inserts each one between its own gyro steps, at the
+  time of its stamp, whenever the message arrives. Never right-multiply it onto the current
+  attitude: a rotation vector belongs to one instant's body axes, and in a roll-pitch launch
+  manoeuvre that leaves degrees behind (2.6 deg for a 60 deg step at 200/250 deg/s). Outside a
+  mission the node follows the controller attitude, which already contains it. The strapdown
+  attitude is re-seeded from the controller at mission start: an increment heard BEFORE the
+  seed frame is in that attitude (dropped), one heard after it is not (inserted) - the
+  controller applies an increment, then builds the IMU frame that contains it and announces
+  it just before that frame. The node therefore does not seed within 20 ms of hearing an
+  increment (`kIncrementTransitS`), so "heard before" cannot be a delivery re-order.
+  The controller dates increments with its own attitude task's clock, off the IMU grid: a
+  date inside an integration step splits that step (`onStep` takes the rate and dt).
+- Bridge time stamps in simulator sessions (2026-11-26, review finding): the bridge client
+  maps the first 4 bytes of a telemetry frame onto the host clock and runs its "timeline went
+  backwards = FC reboot" test on it. The motors frame 0x13 starts with motor data, so with
+  `custom_link_motors_stream` ON the time-sync model was reset by every 0x13 and every ROS
+  stamp was the arrival time. Fixed in `apm_bridge` (`custom_link/frame_time.h`: only frames
+  that start with `ts_us` are mapped). If IMU stamp spacing looks like arrival jitter again
+  (std ~0.6 ms on a 5.4 ms period) or the bridge log never prints `Custom link: rtt`, that
+  is this bug, not the FC.
+- Every box is de-rotated with the `/fpv/gimbal` stream at the box's stamp, in AirSim as on the
+  vehicle: no tracker publishes a camera pose with its boxes. Until 2026-11-30 the AirSim
+  tracker published the image's true capture pose (`/fpv/bbox_camera_pose`) and this node
+  preferred it. That was added on 2026-11-26 because the simulated camera "dragged" (the
+  bridge set a body-relative camera pose from a body pose read ~24 ms before render), so the
+  slerped stream pose put 1-2.4 deg one-frame jumps into the raw line-of-sight elevation.
+  Since 2026-11-27 the simulator has a gimbal plant (`~/Documents/AirSim/settings.json`, camera
+  `Gimbal.ServoTimeConstant: 0.02` s; the bridge sends world orientations) and the drag is gone
+  (image offset's lag behind the pitch rate ~20 ms -> ~0, `tools/airsim_diag/camera_drag.py
+  <run>...`). The two paths then sit within 0.06 deg (median) / 0.2 deg (p90) of each other.
+  The capture pose is a path the vehicle never takes, so it was removed (the publisher in
+  airsim_tracker, the subscription and `cameraPoseForImage` here) - and it had never been
+  used for every box: its message reached this node after the box for about 20% of the valid
+  boxes, which took the stream anyway. Do not read the old node log line "N boxes with their
+  own pose, M from the /fpv/gimbal stream" as valid boxes only: M counts the empty ones too.
+  No difference of the two paths was found on the collision-free pass (10 flights on the
+  stream alone within 0.02 m of 10 on the old path). `tools/airsim_diag/bbox_pose_compare.py`
+  measures the two poses apart on recordings that still carry the topic. A settings file
+  without the plant key, or a plugin built before that date, brings the drag back - and now
+  straight into the measurement.
+- **A hit strikes the balloon, and the "closest approach" is measured after the strike.** The
+  interceptor arrives at 17-19 m/s climbing from below and hits the underside of the balloon's
+  collision hull about 0.74 m from its truth origin; the impulse takes 3-19 m/s and the climb
+  away, and the quad keeps moving under the balloon while the distance keeps shrinking for
+  another ~0.15 s. The recorded closest approach (200 Hz minimum, `summarize.true_cpa`) lies
+  after that in ~80% of hits, so for hits `cpa / up / behind / cross` describe the collision
+  response - about 0.6-0.7 m with a -0.5 m "lateral offset" - not the guidance. The pass
+  itself is `miss / miss_up / miss_cross / miss_behind` (`summarize.contact_geometry`: last
+  truth sample before the strike, relative position and velocity carried straight on):
+  median 0.16 m, p90 0.29 m, max 0.41 m over 235 hits (2026-11-27..30), 0.12 m above and
+  0.07 m to one side of the truth origin. `ab_summary.py` shows both; everything reported as
+  "过靶高度偏差 / 横向偏差 / 最近距" before 2026-11-30 used the post-strike figures and
+  needs reading again (found by an independent audit; e.g. the "cap lowers the height offset
+  by 0.1 m" was the cap changing how often the minimum lands before the strike). The
+  mission's own scored distance (15 Hz samples, the hit criterion) is the same kind of
+  number: fine as a hit test, not as a measure of accuracy.
+- The rest of the drag (2026-11-27, later the same day): with relative poses the simulator formed
+  the camera's target from the airframe pose when the call landed while the bridge had computed
+  it from a pose read 10-15 ms earlier (+5 ms median, upper quartile +12 ms). The bridge's
+  MISSION/HORIZON now send world orientations instead (`airsim.world_orientation_commands`, on
+  in `sitl_parameters.yaml`; lag -2.6 ms, quartiles -2.8..-2.2, `gimbal_world_orientation_test`
+  in apm_bridge). It needs the simulator plugin with the RPC `simSetCameraOrientationWorld` -
+  the bridge log then says `AirSim gimbal API: simSetCameraOrientationWorld failed: ... could not
+  find function` and the `/fpv/gimbal` stream stops: update the plugin (cosys_airsim
+  `docs/betaflight_sitl.md`, "Rebuilding": the RPC lives in the prebuilt `libAirLib.a`) or set the
+  parameter to false. After changing the camera path, plugin or bridge, run
+  `tools/airsim_diag/camera_command_check.py` (paused, frame by frame).
+- A mission that aborts before arming with `launch surface not reached safely` (1 of 532, run
+  `plant2_capoff_r25`, 2026-11-27) was a simulator race, not the launch: the placement teleport
+  (`simSetVehiclePose`, 30 m above the surface, the vehicle must land on its own collision)
+  landed between the two halves of the simulator's tick, so the pawn was moved by a SWEEP from the
+  spawn point - blocked by the underside of the launch structure - instead of being teleported.
+  The physics pose fell through the surface (ground contact is reported by the pawn). Fixed in
+  the plugin (`MultirotorPawnSimApi`, `pose_word_`); `tools/airsim_diag/teleport_race_check.py N`
+  repeats that teleport at the worst moment on demand (old code 0 of 2 landed, new code 3 of 3).
+- `tools/airsim_diag/` — record (all streams + 40 Hz truth) -> analyse -> replay through the
+  real `leso::LesoStack`. Use it before tuning anything.
+
+## LESO diagnosis tooling
+
+See `tools/airsim_diag/README.md`. `batch.sh <tag> <N>` flies N recorded flights;
+`summarize.py <tag...>` tabulates scored / interpolated / true closest approach with exact
+Clopper-Pearson lower bounds; `replay_leso.cpp` replays a recording through the real
+estimator so a change is judged on the same flight.
+`attitude_error.py <run...>` shows what a step of the TRUE attitude (a launcher snap, or one
+injected with `airsim_intercept_mission.py --truth-snap T:ROLL:PITCH:YAW`) did to the
+controller's and to this node's attitude, and how fast the simulator's correction healed it;
+`launch_health.py <run>` is the launch-phase check (stalls, true attitude snaps, droop).

@@ -57,12 +57,22 @@ InterceptorNodeRelativeIMMUKF::InterceptorNodeRelativeIMMUKF() : Node("intercept
         this->get_parameter("topics.gimbal").as_string(), rclcpp::SensorDataQoS(),
         std::bind(&InterceptorNodeRelativeIMMUKF::gimbal_callback, this, std::placeholders::_1), sub_options);
 
+    // Simulator attitude increments (the bridge's 0x17): rotations the body made in one step
+    // that the gyro did not carry. Applied once to the strapdown attitude, see the callback.
+    attitude_inc_sub_ = this->create_subscription<geometry_msgs::msg::Vector3Stamped>(
+        this->get_parameter("topics.attitude_increment").as_string(),
+        rclcpp::QoS(rclcpp::KeepLast(10)).reliable(),
+        std::bind(&InterceptorNodeRelativeIMMUKF::attitudeIncrementCallback, this, std::placeholders::_1), sub_options);
+
     extended_state_sub_ = this->create_subscription<mavros_msgs::msg::ExtendedState>(
         this->get_parameter("topics.extended_state").as_string(), 10,
         std::bind(&InterceptorNodeRelativeIMMUKF::extended_state_callback, this, std::placeholders::_1), sub_options);
 
     control_pub_ = this->create_publisher<quadrotor_msgs::msg::ControlCommand>(
         this->get_parameter("topics.control").as_string(), 10);
+    if (leso_backend_ && !leso_debug_topic_.empty()) {
+        leso_debug_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>(leso_debug_topic_, 50);
+    }
     mission_state_pub_ = this->create_publisher<std_msgs::msg::Bool>(
         this->get_parameter("topics.mission_state").as_string(), 10);
 
@@ -95,6 +105,7 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<std::string>("topics.imu", "/mavros/imu/data");
     this->declare_parameter<std::string>("topics.bbox", "/fpv/target_bbox");
     this->declare_parameter<std::string>("topics.gimbal", "/fpv/gimbal");
+    this->declare_parameter<std::string>("topics.attitude_increment", "/fpv/attitude_increment");
     this->declare_parameter<std::string>("topics.extended_state", "/mavros/extended_state");
     this->declare_parameter<std::string>("topics.mission_launch", "/fpv/tracker_trigger");
     this->declare_parameter<std::string>("topics.mission", "/fpv/mission_launch");
@@ -154,6 +165,15 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.a_lat_tilt_end_deg", 85.0);   // ... end (a_lat -> 0); the <=68 deg flight envelope is untouched
     this->declare_parameter<double>("controller.a_lat_bank_start_deg", 20.0); // |bank|-keyed lateral-authority taper start: full authority below this bank (single-axis-gimbal roll-coupling guard, 2026-11-09)
     this->declare_parameter<double>("controller.a_lat_bank_end_deg", 45.0);   // ... end (a_lat -> 0 above this bank)
+    // Pitch-only gimbal MISSION window (see AdvancedHybridController::set_gimbal_window):
+    // camera-to-nose angle at the window's lower bound = 90 - gimbal.pitch_mission_max of the
+    // bridge (20 deg for the C20S profile). Axial braking (nose-up) is then limited so the
+    // target cannot be pushed below the bottom of the image. 0 = off.
+    // Heading-rate limit (rad/s): the pitch-only camera yaws with the body and the tracker can
+    // only follow a bounded image sweep. 0 = only physics.max_body_rate applies.
+    this->declare_parameter<double>("controller.max_yaw_rate", 0.0);
+    this->declare_parameter<double>("controller.gimbal_window_min_deg", 0.0);
+    this->declare_parameter<double>("controller.gimbal_window_keep_frac", 0.5); // fraction of the vertical half-FOV kept clear
     this->declare_parameter<double>("controller.gimbal_nose_up_max_deg", 35.0); // max body nose-up the gimbal can compensate (C20S +40 deg up-travel minus the 5 deg down-gaze bias); 0 = unlimited
     this->declare_parameter<double>("radar.motion_gate_factor", 3.0); // widens the bbox-radar LOS gate for moving targets: bearing_tol += this * v_perp * delay / r
     this->declare_parameter<double>("controller.lateral_decay_floor", 0.4);  // Fix D: close-range a_lat floor
@@ -181,6 +201,11 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("control.rate", 100.0);
     this->declare_parameter<double>("control.rate_tc", 0.02);
     this->declare_parameter<bool>("control.rate_control_attenuation", true);
+    // Launcher hand-over: the vehicle still sits on the launch tray when the first commands
+    // arrive, and a hard pitch-over right then tips it into the tray. Body-rate commands are
+    // held at zero for the delay, then ramped in over the ramp time (s; 0 = off).
+    this->declare_parameter<double>("control.launch_rate_delay_s", 0.0);
+    this->declare_parameter<double>("control.launch_rate_ramp_s", 0.0);
     this->declare_parameter<bool>("use_simulation", false);
     this->declare_parameter<bool>("collision_detection_enable", false);
     this->declare_parameter<double>("collision_min_ratio", 0.0);
@@ -192,6 +217,8 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.vertical_brake_delay", 0.0);
     this->declare_parameter<double>("controller.terminal_arrival_margin", 0.0);
     this->declare_parameter<double>("controller.terminal_arrival_range", 0.0);
+    this->declare_parameter<double>("controller.arrival_axial_margin", 1.15);
+    this->declare_parameter<double>("controller.arrival_axial_floor", 4.0);
     this->declare_parameter<double>("controller.capture_range", 2.0);
     this->declare_parameter<double>("controller.visual_speed_gain", 0.0);
     this->declare_parameter<double>("controller.visual_speed_floor", 0.0);
@@ -233,16 +260,12 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("leso.quarantine_s", 0.0);   // s after mission start: ignore
                                                                  // vision (launch pitch-over outliers)
     this->declare_parameter<double>("leso.stale_taper_s", 1.5);  // s without vision -> taper
-    this->declare_parameter<double>("leso.b0_auth_full", 0.10);  // b0 at/above: full normal authority
-    this->declare_parameter<double>("leso.b0_auth_floor", 0.15); // far-range authority floor
+    this->declare_parameter<double>("leso.att_eta_on", 0.5);    // 1/s, eta at/above: full authority
+    this->declare_parameter<double>("leso.att_eta_tau", 0.5);   // s, authority-ramp eta EMA
     this->declare_parameter<double>("leso.el_term_max", 3.0);    // m/s^2 terminal vertical el term
     this->declare_parameter<double>("leso.yaw_ff_gain", 1.0);    // scale on x2_az heading feedforward
     this->declare_parameter<double>("leso.yaw_ff_tau", 0.2);     // s, EMA on the yaw feedforward
     this->declare_parameter<double>("leso.yaw_ff_max", 3.0);     // rad/s, cap on the yaw feedforward (AirSim: gain 0)
-    // b0 width prior source: FIXED w_guess (default — the estimator's W state
-    // drifts in AirSim monocular runs, e.g. 1.5->2.0 for a 1.2 m balloon, and
-    // L_nom scales N_eff directly) or the live estimator width (radar-locked).
-    this->declare_parameter<bool>("leso.use_estimator_width", false);
     // LESO LOS measurement source: RAW decoupled pixel angles (default) or the
     // IMM-UKF's FILTERED relative-state bearing (atan2/asin of r_est — the
     // same proven frame/pose/measurement chain the baseline guidance uses).
@@ -251,6 +274,29 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // LESO then extracts lambda_dot/d-hat (its actual APN value-add) from a
     // clean bearing stream. AirSim profile sets true.
     this->declare_parameter<bool>("leso.use_estimator_los", false);
+    // Full-rate LESO diagnostics topic ("" disables).
+    this->declare_parameter<std::string>("leso.debug_topic", "");
+    // Scale-free terminal (SFT): tau-law axial + bearing-only vertical inside
+    // eta >= sft_eta_on — no r_est/W anywhere in the endgame (see leso_guidance.h)
+    this->declare_parameter<bool>("leso.sft_enable", false);
+    // NOTE: declare_parameter defaults OVERRIDE the LesoParams struct defaults — keep
+    // them equal (the 0.8 / 6.0 here silently defeated the tuned 0.55 / 4.0 in every
+    // AirSim flight until 2026-11-25).
+    this->declare_parameter<double>("leso.sft_eta_on", 0.55);  // 1/s
+    this->declare_parameter<double>("leso.sft_a_brk", 4.0);    // m/s^2
+    this->declare_parameter<double>("leso.sft_bpx_on", 40.0);  // px range gate
+    // Elevation PN as the vertical law (see LesoInput.vertical_pn).
+    this->declare_parameter<bool>("leso.vertical_pn", true);
+    // Aim-point vertical offset [m]: the guidance aims this far BELOW the visual
+    // (bbox-centre) point. The AirSim balloon's envelope centre sits 0.675 m above
+    // the pawn origin that the mission scores (mesh offset 45 cm x actor scale 1.5;
+    // measured +0.45..0.47 m from the camera, which is 0.2 m below the vehicle
+    // origin). 0 = aim at the visual centre.
+    this->declare_parameter<double>("leso.aim_drop_m", 0.0);
+    this->declare_parameter<double>("leso.sft_k_ax", 1.5);
+    this->declare_parameter<double>("leso.sft_a_ax_max", 8.0); // m/s^2
+    this->declare_parameter<double>("leso.apn_kr", 0.5);        // scale-free APN bias gain (0=off)
+    this->declare_parameter<double>("leso.apn_a_max", 3.0);     // m/s^2 APN bias clamp
 
     // ---- Radar relay (mid-course guidance before the target enters the camera FOV) --------
     // An external radar tracks BOTH the target and the interceptor and reports each as a
@@ -358,6 +404,8 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     } else {
         ctrl_coeff_ = 1.0;
     }
+    launch_rate_delay_s_ = std::max(0.0, this->get_parameter("control.launch_rate_delay_s").as_double());
+    launch_rate_ramp_s_ = std::max(0.0, this->get_parameter("control.launch_rate_ramp_s").as_double());
     double N = this->get_parameter("controller.N").as_double();
     double K_att = this->get_parameter("controller.K_att").as_double();
     double K_yaw = this->get_parameter("controller.K_yaw").as_double();
@@ -422,6 +470,9 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     controller_->set_terminal_arrival(
         this->get_parameter("controller.terminal_arrival_margin").as_double(),
         this->get_parameter("controller.terminal_arrival_range").as_double());
+    controller_->set_arrival_axial_cap(
+        this->get_parameter("controller.arrival_axial_margin").as_double(),
+        this->get_parameter("controller.arrival_axial_floor").as_double());
     controller_->set_visual_speed_gain(
         this->get_parameter("controller.visual_speed_gain").as_double(),
         this->get_parameter("controller.visual_speed_floor").as_double());
@@ -447,6 +498,10 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
         this->get_parameter("controller.a_lat_bank_end_deg").as_double());
     controller_->set_gimbal_nose_up_max(this->get_parameter("controller.gimbal_nose_up_max_deg").as_double());
+    controller_->set_gimbal_window(
+        this->get_parameter("controller.gimbal_window_min_deg").as_double(),
+        this->get_parameter("controller.gimbal_window_keep_frac").as_double());
+    controller_->set_max_yaw_rate(this->get_parameter("controller.max_yaw_rate").as_double());
     dither_radar_range_ = std::max(0.0, this->get_parameter("controller.dither_radar_range").as_double());
     vel_smooth_tc_ = this->get_parameter("estimation.vel_smooth_tc").as_double();
     gyro_attitude_during_mission_ = this->get_parameter("estimation.gyro_attitude_during_mission").as_bool();
@@ -488,8 +543,8 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         p.eta_r_floor = this->get_parameter("leso.eta_r_floor").as_double();
         p.quarantine_s = std::max(0.0, this->get_parameter("leso.quarantine_s").as_double());
         p.stale_taper_s = this->get_parameter("leso.stale_taper_s").as_double();
-        p.b0_auth_full = this->get_parameter("leso.b0_auth_full").as_double();
-        p.b0_auth_floor = this->get_parameter("leso.b0_auth_floor").as_double();
+        p.att_eta_on = this->get_parameter("leso.att_eta_on").as_double();
+        p.att_eta_tau = this->get_parameter("leso.att_eta_tau").as_double();
         p.sigma_px = this->get_parameter("perception.bbox_size_std_dev").as_double() > 0.0
                          ? this->get_parameter("perception.bbox_size_std_dev").as_double() : 2.0;
         if (!std::isfinite(p.wo) || p.wo < 4.0 || p.wo > 22.0)
@@ -501,13 +556,44 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         if (!(p.eta_atten_hi > p.eta_atten_lo))
             throw std::invalid_argument("leso.eta_atten_hi must exceed leso.eta_atten_lo");
         p.wo = std::min(p.wo, 22.0);
-        leso_params_ = p;
-        leso_.setParams(p);
+        // (setParams moved below — the early call shipped the struct defaults
+        // with sft/apn unset; SFT never engaged in ANY run 2026-11-20 PM)
         leso_yaw_ff_gain_ = this->get_parameter("leso.yaw_ff_gain").as_double();
         leso_yaw_ff_tau_ = std::max(0.0, this->get_parameter("leso.yaw_ff_tau").as_double());
         leso_yaw_ff_max_ = std::max(0.0, this->get_parameter("leso.yaw_ff_max").as_double());
-        leso_use_width_ = this->get_parameter("leso.use_estimator_width").as_bool();
+        leso_el_term_max_ = this->get_parameter("leso.el_term_max").as_double();
+        if (!std::isfinite(leso_el_term_max_) || leso_el_term_max_ < 0.0)
+            throw std::invalid_argument("leso.el_term_max must be a finite vertical acceleration >= 0 (m/s^2)");
         leso_use_est_los_ = this->get_parameter("leso.use_estimator_los").as_bool();
+        leso_debug_topic_ = this->get_parameter("leso.debug_topic").as_string();
+        p.sft_enable = this->get_parameter("leso.sft_enable").as_bool();
+        p.sft_eta_on = this->get_parameter("leso.sft_eta_on").as_double();
+        p.sft_a_brk = this->get_parameter("leso.sft_a_brk").as_double();
+        p.sft_bpx_on = this->get_parameter("leso.sft_bpx_on").as_double();
+        leso_vertical_pn_ = this->get_parameter("leso.vertical_pn").as_bool();
+        leso_aim_drop_ = this->get_parameter("leso.aim_drop_m").as_double();
+        p.sft_k_ax = this->get_parameter("leso.sft_k_ax").as_double();
+        p.sft_a_ax_max = this->get_parameter("leso.sft_a_ax_max").as_double();
+        p.apn_kr = this->get_parameter("leso.apn_kr").as_double();
+        p.apn_a_max = this->get_parameter("leso.apn_a_max").as_double();
+        leso_params_ = p;
+        leso_.setParams(p);
+        // Effective configuration, logged once: three separate times a batch was flown
+        // with parameters that never reached the stack (declare_parameter defaults
+        // overriding the struct, setParams() called before the assignments). This line
+        // is the record of what actually ran.
+        RCLCPP_INFO(this->get_logger(),
+            "[LESO-CFG] wo=%.2f N=%.2f N_low=%.2f ldot=[%.2f,%.2f] tau=%.3f dead=%.4f alat=%.1f "
+            "apn=%.2f qrn=%.2f estLos=%d vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
+            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f",
+            p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
+            p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
+            (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
+            p.sft_bpx_on, p.att_eta_on, p.atten_floor,
+            (int)this->get_parameter("estimation.gyro_attitude_during_mission").as_bool(),
+            this->get_parameter("estimation.w_guess").as_double(),
+            (int)this->get_parameter("estimation.freeze_width").as_bool(), leso_yaw_ff_gain_,
+            leso_el_term_max_);
     }
     radar_topic_target_ = this->get_parameter("radar.topic_target").as_string();
     radar_topic_own_ = this->get_parameter("radar.topic_interceptor").as_string();
@@ -1120,6 +1206,10 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
         gimbal_q_now = latest_gimbal_q_;
         gimbal_rcvd = gimbal_received_;
         if (use_gimbal_ && gimbal_rcvd) {
+            // The box is de-rotated with the /fpv/gimbal stream at the box's stamp - in AirSim as
+            // on the vehicle, where the tracker sends no camera pose with its boxes (until
+            // 2026-11-30 the AirSim tracker's capture-time pose was preferred when present; see
+            // camera_pose_history.h).
             const auto matched = gimbal_history_.at(t_now);
             if (!matched) {
                 RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
@@ -1206,6 +1296,13 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
 
     // Relative-state estimator: x[0:3] IS the relative position, x[3:6] the relative velocity.
     Eigen::Vector3d r_est = result.second.segment<3>(0);
+    // Aim point below the visual centre (leso.aim_drop_m): shifts the estimated
+    // relative vector in WORLD vertical only, so the bearing (exact) is re-targeted
+    // and every downstream consumer (LESO feed, cache, vertical law, gates) sees the
+    // scored point. Independent of the range-scale error k.
+    if (leso_backend_ && leso_aim_drop_ != 0.0) {
+        r_est(2) -= leso_aim_drop_;
+    }
     const Eigen::Vector3d rel_vel_now = smooth_rel_vel(result.second.segment<3>(3), t_now);
     const Eigen::Vector3d v_est = rel_vel_now;   // relative velocity (no ownship vel available)
 
@@ -1227,7 +1324,7 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
             double lam_az_feed = los_az_world;
             double lam_el_feed = los_el;
             if (leso_use_est_los_ && estimator_->initialized) {
-                const Eigen::Vector3d r_f = result.second.segment<3>(0);
+                const Eigen::Vector3d r_f = r_est;
                 const double rn = std::max(r_f.norm(), 0.5);
                 lam_az_feed = std::atan2(r_f(1), r_f(0));
                 lam_el_feed = std::asin(clamp(r_f(2) / rn, -1.0, 1.0));
@@ -1235,6 +1332,17 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
             std::lock_guard<std::mutex> ll(leso_mtx_);
             const double t_state = (last_leso_step_t_ > 0.0) ? last_leso_step_t_ : t_now;
             leso_.visionUpdate(lam_az_feed, lam_el_feed, s, cam_fx_, t_now, t_state);
+            // los_az_world / los_el still hold the RAW pixel+pose LOS here (the
+            // estimator-LOS switch only rebinds the local lam_*_feed copies)
+            leso_raw_az_ = los_az_world;
+            leso_raw_el_ = los_el;
+            leso_raw_t_ = t_now;
+            leso_raw_lat_ = (this->get_clock()->now() - rclcpp::Time(msg->header.stamp)).seconds();
+            leso_raw_valid_ = true;
+
+            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS,
+                "[LESO-M] azM=%+.4f elM=%+.4f s=%.1f estLos=%d", lam_az_feed, lam_el_feed, s,
+                (int)(leso_use_est_los_ && estimator_->initialized));
         }
     }
 
@@ -1657,29 +1765,40 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
             r_radar.norm() < dither_radar_range_;
     }
     // ---- LESO backend step (guidance.backend = "leso") ---------------------------
-    // Predict at the control rate with the measured ownship world accel; the
-    // width prior L_nom is the estimator's LIVE W state (b0 = s/x(9) => N_eff
-    // = N exactly and zero dither leak into x3; a wrong constant prior scales
-    // N_eff by L_nom/W_true). Locks: sequential scoped (odom already released,
-    // estimator released, then leso) — no nesting inversion with the bbox path
-    // (estimator -> leso).
+    // Predict at the control rate with the measured ownship world accel. The
+    // LESO stack reads no estimator state: its only width dependence is the
+    // observer's known-input scale b0 = s/L_nom, with L_nom the FIXED prior
+    // estimation.w_guess (until 2026-11-30 leso.use_estimator_width could put
+    // the IMM-UKF's x(9) there). Locks: sequential scoped (odom already
+    // released, then leso) — no nesting with the bbox path (estimator -> leso).
     LesoInput leso_in;
     if (leso_backend_) {
-        double L_nom = w_guess_;
-        if (leso_use_width_) {
-            std::lock_guard<std::mutex> elock(estimator_mtx_);
-            if (estimator_ && estimator_->initialized) {
-                L_nom = clamp(estimator_->imm_ukf->x(9), 0.3, 5.0);
-            }
-        }
+        const double L_nom = w_guess_;
         std::lock_guard<std::mutex> ll(leso_mtx_);
         if (leso_.initialized()) {
             const double dt_leso = clamp(
                 (last_leso_step_t_ > 0.0) ? t_now - last_leso_step_t_ : 1.0 / control_rate_,
                 0.001, 0.05);
             last_leso_step_t_ = t_now;
-            const leso::LesoOutput lout = leso_.step(t_now, dt_leso, a_world_now, L_nom);
+            // ownship closing speed for the tau law: IMU strapdown own velocity
+            // projected on the CURRENT LOS estimate (PURE ownship — no vision
+            // scale). Two-pass: previous tick's lam gives the basis now.
+            const double vc_own = static_cast<double>(
+                own_vel_now.dot(leso::losRAz(leso_prev_az_, leso_prev_el_)));
+            const leso::LesoOutput lout = leso_.step(
+                t_now, dt_leso, a_world_now, L_nom,
+                this->get_parameter("controller.v_des").as_double(), vc_own);
+            leso_prev_az_ = lout.lam_az;
+            leso_prev_el_ = lout.lam_el;
+            leso_dbg_ = lout;
             if (lout.valid) {
+                leso_in.sft_active = lout.sft_active;
+                leso_in.a_R_tau = lout.a_R_tau;
+                leso_in.vc_own = lout.vc_own;
+                leso_in.lam_el = lout.lam_el;
+                // elevation PN owns the vertical law once the observer is fed
+                leso_in.vertical_pn = leso_vertical_pn_ && lout.fed_ok &&
+                                     (t_now - lout.fed_t) < 0.3;
                 leso_in.active = true;
                 leso_in.a_az = lout.a_az;
                 leso_in.a_el = lout.a_el;
@@ -1698,10 +1817,11 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
                 leso_in.el_term_max = leso_el_term_max_;
                 RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS * 2,
                     "[LESO] az=%.3f el=%.3f x2=[%+.3f %+.3f] d=[%+.2f %+.2f] eta=%.2f b0=%.3f "
-                    "a=[%+.1f %+.1f] att=%.2f L_nom=%.2f",
+                    "a=[%+.1f %+.1f] att=%.2f L_nom=%.2f sft=%d aR=%+.1f elZ=%+.1f",
                     lout.lam_az, lout.lam_el, lout.lam_az_dot, lout.lam_el_dot,
                     lout.d_az, lout.d_el, lout.eta, lout.b0, lout.a_az, lout.a_el,
-                    lout.att, L_nom);
+                    lout.att, L_nom, (int)lout.sft_active, lout.a_R_tau,
+                    lout.el_term_full);
             }
         }
     }
@@ -1747,6 +1867,21 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     cmd->bodyrates.x = ctrl_coeff_ * ctrl[1];
     cmd->bodyrates.y = ctrl_coeff_ * ctrl[2];
     cmd->bodyrates.z = ctrl_coeff_ * ctrl[3];
+    // Launcher hand-over. The first guidance tick asks for the full pitch-over rate (the
+    // K_att P-law saturates at max_body_rate) while the vehicle is still on the tray: the
+    // mission script releases it ~50-100 ms later and it slides back down the tray until
+    // the thrust builds. Tipping over inside the tray makes the simulator hold the body in
+    // its mounted/collision state, where the injected gyro is blind to the rotation that
+    // really happens: the FC attitude misses 10-25 deg for the rest of the flight (AirSim
+    // 2026-11-25/26: gyro held exactly for 65-300 ms in 9 of 66 flights; 5 of them were
+    // lost - flew backwards, 2 m low, or into the gimbal-window failure).
+    if (t_rel < launch_rate_delay_s_ + launch_rate_ramp_s_) {
+        const double ramp = std::max(launch_rate_ramp_s_, 1e-9);
+        const double scale = std::max(0.0, std::min(1.0, (t_rel - launch_rate_delay_s_) / ramp));
+        cmd->bodyrates.x *= scale;
+        cmd->bodyrates.y *= scale;
+        cmd->bodyrates.z *= scale;
+    }
     last_cmd_ = Eigen::Vector3d(cmd->bodyrates.x, cmd->bodyrates.y, cmd->bodyrates.z);
     // Capture the last good (detected) command for terminal coast-on-dropout. Stored AFTER the
     // EMA low-pass so coast reproduces the exact last-published attitude/thrust (straight-line
@@ -1759,6 +1894,66 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         frozen_rate_y_ = cmd->bodyrates.y;
         frozen_rate_z_ = cmd->bodyrates.z;
         has_frozen_cmd_ = true;
+    }
+    if (leso_debug_pub_ && leso_backend_) {
+        // Layout (index: quantity):
+        //   0 t_now(IMU clock)  1 lam_az  2 lam_el  3 x2_az  4 x3_az  5 x2_el  6 x3_el
+        //   7 x2_az_f(ctrl EMA) 8 x2_el_f  9 eta  10 eta_ema  11 b0  12 a_az  13 a_el
+        //  14 att  15 sft_active  16 a_R_tau  17 vc_own  18 L_nom (= estimation.w_guess, fixed)
+        //  19 innov_az  20 innov_el  21 gs_az  22 gs_el  23 fed_az  24 fed_el  25 fed_t  26 fed_ok
+        //  27 raw_az(pixel+pose)  28 raw_el  29 raw_t(bbox stamp)  30 raw_latency(arrival-stamp)
+        //  31..33 r_est xyz  34..36 v_est xyz  37..39 a_t xyz  40 W(x9)  41..43 own_vel xyz
+        //  44..46 a_world xyz  47..49 gyro xyz(body)  50 cache.los_rate  51 has_bbox  52 bbox_size
+        //  53 R_est_norm  54 cache.los_az_world  55 cache.los_el  56 az_bore  57 los_az_err
+        //  58 boresight_el(NaN=none)  59 roll  60 pitch  61 yaw  62 own v_z  63 axial_speed  64 t_rel
+        //  65 cmd thrust  66..68 cmd body rates (post EMA, as published)
+        //  69 a_fwd (axial command after caps/jerk)  70 v_des_eff  71 tilt_fwd_raw (before FOV/window clamps)
+        //  72 tilt_fwd (final attitude reference)  73 for_excess (target below the gimbal-window keep zone)
+        //  -> 74 values
+        auto d = std::make_unique<std_msgs::msg::Float64MultiArray>();
+        d->data.reserve(74);
+        const auto put = [&d](double v) { d->data.push_back(v); };
+        put(t_now);
+        if (leso_dbg_.valid) {
+            put(leso_dbg_.lam_az); put(leso_dbg_.lam_el); put(leso_dbg_.lam_az_dot); put(leso_dbg_.d_az);
+            put(leso_dbg_.lam_el_dot); put(leso_dbg_.d_el); put(leso_dbg_.x2_az_f); put(leso_dbg_.x2_el_f);
+            put(leso_dbg_.eta); put(leso_dbg_.eta_ema); put(leso_dbg_.b0); put(leso_dbg_.a_az); put(leso_dbg_.a_el);
+            put(leso_dbg_.att); put(leso_dbg_.sft_active ? 1.0 : 0.0); put(leso_dbg_.a_R_tau); put(leso_dbg_.vc_own);
+            put(w_guess_);
+            put(leso_dbg_.innov_az); put(leso_dbg_.innov_el); put(leso_dbg_.gs_az); put(leso_dbg_.gs_el);
+            put(leso_dbg_.fed_az); put(leso_dbg_.fed_el); put(leso_dbg_.fed_t); put(leso_dbg_.fed_ok ? 1.0 : 0.0);
+        } else {
+            for (int i = 0; i < 26; ++i) put(std::numeric_limits<double>::quiet_NaN());
+        }
+        {
+            std::lock_guard<std::mutex> ll(leso_mtx_);
+            put(leso_raw_valid_ ? leso_raw_az_ : std::numeric_limits<double>::quiet_NaN());
+            put(leso_raw_valid_ ? leso_raw_el_ : std::numeric_limits<double>::quiet_NaN());
+            put(leso_raw_t_); put(leso_raw_valid_ ? leso_raw_lat_ : std::numeric_limits<double>::quiet_NaN());
+        }
+        {
+            std::lock_guard<std::mutex> elock(estimator_mtx_);
+            if (estimator_ && estimator_->initialized) {
+                const Eigen::VectorXd xs = estimator_->imm_ukf->x;
+                for (int i = 0; i < 9; ++i) put(xs(i));
+                put(xs(9));
+            } else {
+                for (int i = 0; i < 10; ++i) put(std::numeric_limits<double>::quiet_NaN());
+            }
+        }
+        for (int i = 0; i < 3; ++i) put(own_vel_now(i));
+        for (int i = 0; i < 3; ++i) put(a_world_now(i));
+        for (int i = 0; i < 3; ++i) put(gyro(i));
+        put(cache.los_rate); put(cache.has_bbox ? 1.0 : 0.0); put(cache.bbox_size); put(cache.r_est.norm());
+        put(cache.los_az_world); put(cache.los_el); put(az_bore); put(los_az);
+        put(boresight_el_meas);
+        put(roll); put(pitch); put(yaw); put(v_z); put(axial_speed); put(t_rel);
+        put(cmd->collective_thrust); put(cmd->bodyrates.x); put(cmd->bodyrates.y); put(cmd->bodyrates.z);
+        {
+            const auto &dbg = controller_->last_debug_;
+            put(dbg.a_fwd); put(dbg.v_des_eff); put(dbg.tilt_fwd_raw); put(dbg.tilt_fwd); put(dbg.for_excess);
+        }
+        leso_debug_pub_->publish(std::move(d));
     }
     control_pub_->publish(std::move(cmd));
 
@@ -1898,6 +2093,36 @@ void InterceptorNodeRelativeIMMUKF::mission_callback(const std_msgs::msg::Bool::
     mission_launch_callback(header);
 }
 
+// How long after hearing an increment the strapdown attitude may be seeded from the
+// controller's again: several IMU frames, so that an increment cannot still be in transit.
+static constexpr double kIncrementTransitS = 0.02;
+
+void InterceptorNodeRelativeIMMUKF::attitudeIncrementCallback(const geometry_msgs::msg::Vector3Stamped::SharedPtr msg) {
+    // Simulator attitude increment (bridge 0x17, /fpv/attitude_increment): a rotation the body
+    // made that the gyro did not carry (the simulator's collision ground lock and kinematics
+    // lock move the attitude without a twist). The flight controller has already inserted it
+    // into its attitude estimate; the strapdown attitude this node integrates during a mission
+    // has to get it too, exactly once - at the attitude time it is dated for (the message
+    // stamp), not wherever the strapdown attitude is when the message happens to arrive: see
+    // attitude_increment_inserter.h. The insertion itself is done in imu_callback, after the
+    // strapdown attitude has integrated past that time.
+    const Eigen::Vector3d rot(msg->vector.x, msg->vector.y, msg->vector.z);
+    const double angle = rot.norm();
+    if (!rot.allFinite() || !(angle > 1e-9)) {
+        return;
+    }
+    const double at = rclcpp::Time(msg->header.stamp).seconds();
+    std::lock_guard<std::mutex> odom_lock(odom_mtx_);
+    if (!attitude_increment_inserter_.push(at, Eigen::Quaterniond(Eigen::AngleAxisd(angle, rot / angle)))) {
+        return;   // nothing turns
+    }
+    attitude_inc_heard_imu_time_ = last_imu_time_;
+    if (++attitude_inc_heard_ == 1) {
+        RCLCPP_INFO(this->get_logger(),
+            "Simulator attitude increment received (%.2f deg); inserted into the strapdown attitude at its own time", angle * 180.0 / M_PI);
+    }
+}
+
 void InterceptorNodeRelativeIMMUKF::imu_callback(const sensor_msgs::msg::Imu::SharedPtr msg) {
     const double t = rclcpp::Time(msg->header.stamp).seconds();
     std::lock_guard<std::mutex> odom_lock(odom_mtx_);
@@ -1915,14 +2140,27 @@ void InterceptorNodeRelativeIMMUKF::imu_callback(const sensor_msgs::msg::Imu::Sh
             "Ignoring non-increasing IMU timestamp");
         return;
     }
-    if (gyro_attitude_during_mission_ && mission_state_.is_active()) {
+    // An increment heard in the last few IMU frames may still be in transit between the two
+    // streams (the controller announces one just before the IMU frame that contains it): do
+    // not seed the strapdown attitude from the controller's attitude yet, see
+    // attitude_increment_inserter.h. Until then the controller's attitude is used as it is.
+    const bool increment_in_transit = last_imu_time_ > 0.0 &&
+        last_imu_time_ - attitude_inc_heard_imu_time_ < kIncrementTransitS;
+    if (gyro_attitude_during_mission_ && mission_state_.is_active() &&
+        (mission_gyro_initialized_ || !increment_in_transit)) {
         if (!mission_gyro_initialized_) {
             mission_gyro_attitude_ = q.normalized();
             mission_gyro_initialized_ = true;
+            // An increment heard before this frame is already in the controller's attitude.
+            attitude_increment_inserter_.seed(t);
         } else if (last_imu_time_ > 0.0) {
-            mission_gyro_attitude_ = integrate_body_gyro(mission_gyro_attitude_,
-                0.5 * (latest_gyro_ + gyro), std::min(t - last_imu_time_, 0.05));
+            const Eigen::Vector3d gyro_mid = 0.5 * (latest_gyro_ + gyro);
+            const double dt = std::min(t - last_imu_time_, 0.05);
+            mission_gyro_attitude_ = integrate_body_gyro(mission_gyro_attitude_, gyro_mid, dt);
+            attitude_increment_inserter_.onStep(t, gyro_mid, dt);   // see attitudeIncrementCallback
         }
+        // Simulator attitude increments dated up to now go in where they belong.
+        attitude_inc_applied_ += attitude_increment_inserter_.insertDue(t, mission_gyro_attitude_);
         latest_R_b2n_ = mission_gyro_attitude_.toRotationMatrix();
     } else {
         latest_R_b2n_ = q.normalized().toRotationMatrix();

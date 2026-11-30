@@ -243,6 +243,8 @@ def run_scenario(name, backend='leso', seed=0, vision_latency=0.05,
     if backend == 'png':
         cfg.d_ff_gain = 0.0
         cfg.k_nl = 0.0
+    if backend == 'sft':
+        cfg.sft_enable = True
     gui = LesoGuidance(cfg, LesoConfig(wo=wo), EtaConfig(sigma_px=scen['noise_s']))
 
     log = {k: [] for k in ('t', 'range', 'lam_az_t', 'lam_el_t', 'lam_az_hat',
@@ -337,8 +339,9 @@ def run_scenario(name, backend='leso', seed=0, vision_latency=0.05,
 
         # ---- guidance + plant step (a_world fed back one tick late — mirrors
         # the real system using the current IMU sample in the next predict)
+        vc_own = float(plant.vel.dot(rel / max(rng_, 0.1)))
         omega_cmd, thrust, dbg = gui.compute_control(
-            t, plant.R_b2n, prev_a_world, az_bore, v_margin)
+            t, plant.R_b2n, prev_a_world, az_bore, v_margin, vc_own=vc_own)
         prev_a_world = plant.step(thrust, omega_cmd, dt)
         plant.step_gimbal(dt)
 
@@ -447,7 +450,7 @@ def decoupling_test(wo=22.0, amp_deg=30.0, freq=0.5, T=12.0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--scenario', default='all')
-    ap.add_argument('--backend', default='both', choices=['leso', 'png', 'both'])
+    ap.add_argument('--backend', default='both', choices=['leso', 'png', 'sft', 'both'])
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--seeds', type=int, default=1, help='run N seeds, report min/mean')
     ap.add_argument('--wo', type=float, default=15.0)
