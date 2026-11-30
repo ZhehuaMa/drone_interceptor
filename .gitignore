@@ -8,3 +8,4 @@ prototype/**/*.png
 prototype/**/*.log
 .agents/
 skills-lock.json
+tools/airsim_diag

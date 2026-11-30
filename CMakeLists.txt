@@ -83,8 +83,31 @@ if(BUILD_TESTING)
     target_link_libraries(controller_thrust_test m)
     add_test(NAME controller_thrust_test COMMAND controller_thrust_test)
 
+    add_executable(controller_gimbal_window_test test/controller_gimbal_window_test.cpp)
+    target_link_libraries(controller_gimbal_window_test m)
+    add_test(NAME controller_gimbal_window_test COMMAND controller_gimbal_window_test)
+
+    add_executable(controller_arrival_axial_cap_test test/controller_arrival_axial_cap_test.cpp)
+    target_link_libraries(controller_arrival_axial_cap_test m)
+    add_test(NAME controller_arrival_axial_cap_test COMMAND controller_arrival_axial_cap_test)
+
+    add_executable(controller_leso_el_term_test test/controller_leso_el_term_test.cpp)
+    target_link_libraries(controller_leso_el_term_test m)
+    add_test(NAME controller_leso_el_term_test COMMAND controller_leso_el_term_test)
+
+    # The node's parameter wiring against the profile (static check, no ROS needed)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        add_test(NAME leso_params_consistency_test
+                 COMMAND ${Python3_EXECUTABLE} -B -m unittest leso_params_consistency_test
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test)
+    endif()
+
     add_executable(camera_pose_history_test test/camera_pose_history_test.cpp)
     add_test(NAME camera_pose_history_test COMMAND camera_pose_history_test)
+
+    add_executable(attitude_increment_inserter_test test/attitude_increment_inserter_test.cpp)
+    add_test(NAME attitude_increment_inserter_test COMMAND attitude_increment_inserter_test)
 
     add_executable(leso_guidance_test test/leso_guidance_test.cpp)
     target_link_libraries(leso_guidance_test m)

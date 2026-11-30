@@ -36,7 +36,10 @@ The launch loads `config/relative_imm_ukf_params.yaml`. Note: `use_simulation` d
 - Algorithm verification lives in `prototype/`:
   - `prototype/sim_test_relative_imm_ukf.py` — pure-Python mirror of the C++ IMM-UKF + PN/IBVS controller run against simplified quadrotor dynamics + camera model. This is the de-facto test for the estimator/controller.
   - `prototype/ros2_sim_node.py` — ROS2 simulation harness that publishes `/mavros/imu/data` + `/fpv/gimbal` + `/fpv/target_bbox` and consumes `/fpv/control_command`; runs scenarios (nominal, crossing, maneuvering, dropout, noise, wrong_w) producing the `*.csv`/`*_summary.txt`/`*.png` results in `prototype/`. It also simulates the radar relay (`radar_relay`, `radar_far`, `radar_maneuver`, `radar_only` scenarios, or `--radar` on any scenario) with the same noise/latency model as the AirSim radar node.
-  - `prototype/run_scenario.sh <scenario>` — builds and runs the real C++ node in an isolated ROS 2 Humble container. Defaults to the amd64 image; `--backend arm64` selects the fallback. Builds and results stay outside source. Success requires `Intercepted: True`, `NaN commands: 0`, and successful simulator exit.
+  - `prototype/run_scenario.sh <scenario>` — one-shot runner: launches the C++ node (auto-enabling `use_radar` for `radar*` scenarios), drives it, tears both down, prints the summary.
+  - `test/leso_params_consistency_test.py` — static check that `leso.*` declare defaults equal the `LesoParams` struct defaults and that every yaml key is declared (`cd test && python3 -m unittest leso_params_consistency_test`).
+
+**LESO guidance backend** (`guidance.backend: leso`): a second, optional guidance path — per-angle 3rd-order LESO on the de-rotated line of sight, lateral law `N*Vc_own*lamdot`, elevation PN as the vertical law, no dependence on the target-size estimate. See `AGENTS.md` "LESO guidance backend", `doc/leso_dev_plan.md` (P6) and `tools/airsim_diag/README.md` (record → analyse → replay against AirSim; use it before tuning).
 
 ## Architecture (big picture)
 
@@ -65,6 +68,18 @@ ROS2 topics (overridable via `topics.*` params): subs `/mavros/imu/data`, `/fpv/
 - **Camera FLU vs estimator RDF frames**: `/fpv/gimbal` orientation is q_C_W in the FLU camera frame (x=fwd, y=left, z=up); the estimator works in the RDF optical frame (x=right, y=down, z=fwd). Conversion happens at intake — don't mix them.
 - **Control vector** is `[omega_x, omega_y, omega_z, thrust_accel]` (body rates + collective thrust in m/s²).
 - **`focal_length_` derives from `camera.width_px` + `camera.fov_deg`** — the width handover and terminal monocular range are only as good as it. `airsim_settings.json` must match these before any AirSim run.
+- **Parameter plumbing**: `declare_parameter` defaults override C++ struct defaults whenever a yaml omits the key — keep them equal; `leso_.setParams(p)` must run after every `p.*` assignment. Check the `[LESO-CFG]` line in the node log.
+- **LESO vision correction** happens at the measurement epoch (the bbox arrives ~87 ms after exposure) and is then re-propagated — never innovate against a retrodicted state while correcting the current one.
+- **Gimbal MISSION window**: the pitch-only camera cannot point below nose + 20° (bridge `gimbal.pitch_mission_max` 70). Guidance must respect it: `controller.gimbal_window_min_deg` (0 = off; AirSim profile 20) limits nose-up (axial braking) via `AdvancedHybridController::set_gimbal_window`; without it a braking pull-up at 18-52 m dragged the camera off the balloon in 4 of 30 flights (`doc/leso_dev_plan.md` "P7 续 2").
+- **AirSim batches are fragile**: no harness runs, rebuilds or mission-script edits while one is in flight.
+- **Acceptance-scenario launch timing is fixed** (user decision 2026-11-26): first command =
+  full pitch-over rate, launcher released on it. Keep `control.launch_rate_delay_s` /
+  `launch_rate_ramp_s` and the mission script's `--launcher-release-delay` at 0 in the AirSim
+  profile. Launch-phase attitude failures (body jams in / is snapped by the tray, FC attitude
+  8-37 deg off for the rest of the flight) are a simulator effect: diagnose with
+  `tools/airsim_diag/launch_health.py`, fix in the simulator/FC, not by re-timing the launch.
+- **UE memory**: the off-screen editor grows ~50 GB over a day; restart it (with the ABSOLUTE
+  path to Blocks.uproject) before long batches, or balloon staging starts failing.
 - Headers order: `#pragma once`, then system → ROS → project. Naming: `snake_case` members/methods, `PascalCase` classes, `UPPER_CASE` constants, trailing `_` for members. Comments are intentionally mixed English/中文.
 
 ## Communication preference

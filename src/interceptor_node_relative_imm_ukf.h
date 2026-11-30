@@ -17,9 +17,11 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <vision_msgs/msg/detection2_d.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <quadrotor_msgs/msg/control_command.hpp>
 #include <mavros_msgs/msg/extended_state.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 
 #include <Eigen/Dense>
@@ -33,6 +35,7 @@
 #include <vector>
 
 #include "utils.h"
+#include "attitude_increment_inserter.h"
 #include "camera_pose_history.h"
 #include "imu_strapdown.h"
 #include "relative_imm_ukf.h"
@@ -134,6 +137,7 @@ private:
     // R_b2c_base_ is the FLU(body)->RDF(cam) extrinsic. angular_velocity / orientation_covariance
     // are NOT consumed here — this node runs its own IMM-UKF + body-IMU strapdown.
     void gimbal_callback(const sensor_msgs::msg::Imu::SharedPtr msg);
+    void attitudeIncrementCallback(const geometry_msgs::msg::Vector3Stamped::SharedPtr msg);
 
     // /mavros/extended_state (mavros_msgs/ExtendedState): the bridge's debounced landed
     // detector (relative altitude + confirm times). Read only at mission start: LANDED means
@@ -186,7 +190,8 @@ private:
     // Replaces ONLY the lateral law (+ bounded terminal vertical term + yaw
     // feedforward) through AdvancedHybridController's LesoInput; the IMM-UKF
     // keeps running for every range-keyed gate (capture/coast/reopen/tilt
-    // relax), the width prior (b0 = s/x(9)), and the axial chain inputs.
+    // relax) and the axial chain inputs. The LESO stack itself reads no
+    // estimator state (its width prior is the fixed estimation.w_guess).
     // leso_mtx_ is taken INSIDE estimator_mtx_ (bbox path) and standalone in
     // the control timer — never the reverse.
     bool leso_backend_ = false;
@@ -198,8 +203,22 @@ private:
     double leso_yaw_ff_tau_ = 0.2;     // s, EMA on the yaw feedforward
     double leso_yaw_ff_max_ = 0.5;     // rad/s, cap on the yaw feedforward
     double leso_yaw_ff_ema_ = 0.0;
-    bool leso_use_width_ = false;      // b0 prior from estimator x(9) vs fixed w_guess
     bool leso_use_est_los_ = false;    // LESO lambda from IMM-UKF r_est vs raw pixel angles
+    double leso_prev_az_ = 0.0;        // previous tick LOS basis for the tau-law
+    double leso_prev_el_ = 0.0;        // ownship-closing projection
+    // Full-rate diagnostics of the LESO backend (std_msgs/Float64MultiArray on
+    // leso.debug_topic at the control rate; empty topic disables). Layout is
+    // documented at the publish site in the .cpp.
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr leso_debug_pub_;
+    std::string leso_debug_topic_;
+    bool leso_vertical_pn_ = true;    // elevation PN as the vertical law
+    double leso_aim_drop_ = 0.0;       // m, aim below the visual centre
+    leso::LesoOutput leso_dbg_;        // last LESO step output (diagnostics)
+    double leso_raw_az_ = 0.0;        // raw pixel+pose LOS of the last bbox (pre-estimator)
+    double leso_raw_el_ = 0.0;
+    double leso_raw_t_ = -1.0;        // its header stamp
+    double leso_raw_lat_ = 0.0;       // arrival wall time - stamp (transport latency)
+    bool leso_raw_valid_ = false;
     double leso_el_term_max_ = 3.0;    // m/s^2 terminal vertical el-term cap
 
     // ---- ROS interfaces ----------------------------------------------------------------------
@@ -208,6 +227,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
     rclcpp::Subscription<vision_msgs::msg::Detection2D>::SharedPtr bbox_sub_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr gimbal_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::Vector3Stamped>::SharedPtr attitude_inc_sub_;   // simulator attitude increments
     rclcpp::Subscription<mavros_msgs::msg::ExtendedState>::SharedPtr extended_state_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr radar_target_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr radar_own_sub_;
@@ -317,7 +337,14 @@ private:
     std::mutex odom_mtx_;
     // ODOMETRY-FREE ego state: attitude + preintegrated velocity change from the IMU only.
     Eigen::Matrix3d latest_R_b2n_ = Eigen::Matrix3d::Identity();   // body FLU -> world ENU
-    CameraPoseHistory gimbal_history_;
+    CameraPoseHistory gimbal_history_;      // the /fpv/gimbal stream: every box is de-rotated with it (odom_mtx_)
+    uint64_t attitude_inc_applied_ = 0;     // simulator attitude increments inserted into the strapdown attitude
+    uint64_t attitude_inc_heard_ = 0;       // ... received from the bridge
+    double attitude_inc_heard_imu_time_ = -1.0;   // IMU time of the last frame when one was heard (odom_mtx_)
+    // Simulator attitude increments (bridge 0x17), each dated at the attitude time it belongs
+    // to: inserted into the strapdown attitude at that time, between its own integration steps
+    // (odom_mtx_). See attitude_increment_inserter.h.
+    AttitudeIncrementInserter attitude_increment_inserter_;
     bool gyro_attitude_during_mission_ = false;
     bool mission_gyro_initialized_ = false;
     Eigen::Quaterniond mission_gyro_attitude_ = Eigen::Quaterniond::Identity();
@@ -408,6 +435,10 @@ private:
     double frozen_rate_z_ = 0.0;
 
     double ctrl_coeff_ = 1.0;
+    // Launcher hand-over: body-rate commands are held at zero for launch_rate_delay_s_ after
+    // mission start and then ramped in over launch_rate_ramp_s_ (both 0 = off).
+    double launch_rate_delay_s_ = 0.0;
+    double launch_rate_ramp_s_ = 0.0;
     double g_ = 9.81;              // gravity (from physics.g config)
     Eigen::Vector3d last_cmd_ = Eigen::Vector3d::Zero();
 };

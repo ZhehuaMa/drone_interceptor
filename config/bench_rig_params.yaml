@@ -198,7 +198,7 @@ interceptor_node_relative_imm_ukf:
       #      height error is removed BY arrival (the proportional dz law and the
       #      simultaneous-arrival profile cap leave no margin for vertical tracking lag —
       #      from-below engagements arrived systematically ~1 m low);
-      #  (2) axial: cap the closing speed at 1.15 * |v_z_realized| * r_xy / |dz| so the
+      #  (2) axial: cap the closing speed at arrival_axial_margin * max(|v_z|, 2 m/s) * r_xy / |dz| so the
       #      horizontal channel cannot outrun the climb the airframe is actually delivering
       #      (deep far-side launches at 14-17 m/s still passed 2 m low with (1) alone);
       #      floored at 4 m/s, dies out as dz -> 0. margin = 0 disables both.

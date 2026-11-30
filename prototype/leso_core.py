@@ -175,22 +175,30 @@ class LesoConfig:
 class MultiRateLESO3:
     """State [x1, x2, x3] = [lambda, lambda_dot, d].
 
-    Correction form (FINAL, replaces both the doc's Euler batch and an earlier
-    ZOH held-innovation variant): POLE-MATCHED ONE-SHOT correction per vision
-    frame — at each measurement, x += K·e with e = lam_meas − x1(t_meas)
-    (first-order retrodicted; one-shot so no positive-feedback path), and
-        m = exp(-wo·T),  T = this frame's interval (clamped [5ms, 300ms]),
-        K = [1−m³,  3(1−m)²(1+m)/(2T),  (1−m)³/T²]
-    which places ALL eigenvalues of the discrete error map exactly at m
-    (verified numerically to 1e-5 for wo∈[12,26], T∈[1/60,0.2]) —
-    unconditionally stable for ANY frame gap, unlike the doc's b·T gains
-    (rho>1 past wo≈25.5 at 30 Hz, rho=18 at a 100 ms gap).
-    The ZOH variant carried a staircase bias ~lam_dot·T/2 into e, which b3
-    integrated into d-hat (railed d̂ at high LOS rates) — pole-matched has no
-    inter-frame correction at all."""
+    Python mirror of the C++ MultiRateLESO3 (src/leso_guidance.h), 2026-11-25.
+    The observer state is at t_state; a measurement that arrives AFTER its epoch
+    (a bbox lands ~87 ms after exposure in AirSim, 50 ms in the ROS harness) is
+    processed AT ITS EPOCH and the state is re-propagated to now with the stored
+    ownship-acceleration inputs (rewind / correct / replay):
+      every predict interval records (t0, dt, u = b0*a_M_perp, x0);
+      visionUpdate: find the interval holding the epoch, integrate the partial
+      step, apply the pole-matched ONE-SHOT correction there
+          x += K*e, K = [1-m^3, 3(1-m)^2(1+m)/(2T), (1-m)^3/T^2], m = exp(-wo*T)
+      (all eigenvalues of the discrete error map at m), then replay forward.
+    History: the former form took the innovation against a first-order
+    retrodicted state (x1 - x2*lag) but added K to the CURRENT state; at 87 ms
+    the innovation decay factor was ~0.8-1.0 instead of 0.22 and x2 was garbage
+    (recorded AirSim flight: x2 error rms 0.70 rad/s for a true LOS rate of
+    0.03-0.06; after the fix 0.074). Every earlier unit test used lag = 0.
+    Tiered dropout policy: gap > 0.3 s resets; adaptive innovation gate;
+    gap > 2 frames decays x3; per-frame state-jump caps; noise governor.
+    """
+
+    KHIST = 64
 
     def __init__(self, cfg: LesoConfig | None = None):
         self.cfg = cfg or LesoConfig()
+        wo = self.cfg.wo
         self.x = np.zeros(3)
         self.initialized = False
         self.t_meas = -1.0
@@ -198,85 +206,132 @@ class MultiRateLESO3:
         self.innov_ema = 0.0
         self.gates_rejected = 0
         self.reject_streak = 0
+        self.hist = deque()            # dicts: t0, dt, u, x0, has_m, tm, xm
+        self.u_last = 0.0
+        self.last_innov = 0.0
+        self.last_gain_scale = 1.0
 
     def reset(self, lam0: float, t: float):
         self.x = np.array([lam0, 0.0, 0.0])
         self.t_meas = t
         self.t_state = t
         self.innov_ema = 0.0
-        self.initialized = True
         self.gates_rejected = 0
         self.reject_streak = 0
+        self.hist.clear()
+        self.initialized = True
 
     def vision_update(self, lam_meas: float, t_meas: float, t_state_now: float) -> bool:
-        """New decoupled measurement at epoch t_meas (state at t_state_now).
-
-        Tiered dropout policy: a long gap (>0.3 s) RESETS from the measurement
-        (correcting a free-run-drifted state kicks x2); the innovation gate is
-        adaptive (10-sigma of measurement noise + predicted x2 drift over the
-        gap); a >2-frame gap decays x3 (stale disturbance information)."""
         if not self.initialized:
             self.reset(lam_meas, t_meas)
             return True
         gap = t_meas - self.t_meas
+        if gap <= 0.0:
+            return False                          # duplicate / out-of-order stamp
         if gap > 0.3:
             self.reset(lam_meas, t_meas)
             return True
-        lag = clamp(t_state_now - t_meas, 0.0, 0.2)
-        lam_at = self.x[0] - self.x[1] * lag
-        e = wrap_angle(lam_meas - lam_at)
-        gate = max(10.0 * math.sqrt(0.0015 ** 2 + (self.x[1] * gap) ** 2), 0.05)
-        gate = min(gate, self.cfg.innov_gate)
+        x_at = list(self.x)
+        k, h, u_k = None, 0.0, 0.0
+        for idx in range(len(self.hist) - 1, -1, -1):       # newest first
+            sn = self.hist[idx]
+            if sn["t0"] <= t_meas < sn["t0"] + sn["dt"]:
+                k = idx
+                if sn["has_m"] and t_meas >= sn["tm"]:
+                    x_at = list(sn["xm"])
+                    h = t_meas - sn["tm"]
+                else:
+                    x_at = list(sn["x0"])
+                    h = t_meas - sn["t0"]
+                u_k = sn["u"]
+                break
+        in_history = k is not None
+        lead = lag_fb = 0.0
+        if in_history:
+            if h > 0.0:                                        # partial step to the epoch
+                x_at[0] += x_at[1] * h
+                x_at[1] += (x_at[2] - u_k) * h
+        elif t_meas < self.t_state:
+            # older than the history: second-order retrodiction (re-propagated below)
+            lag_fb = clamp(self.t_state - t_meas, 0.0, 0.2)
+            x_at[0] += -x_at[1] * lag_fb + 0.5 * (x_at[2] - self.u_last) * lag_fb ** 2
+            x_at[1] += -(x_at[2] - self.u_last) * lag_fb
+        elif t_meas > self.t_state:
+            # epoch slightly ahead of the state: innovate against the predicted state
+            lead = min(t_meas - self.t_state, 0.05)
+            x_at[0] += x_at[1] * lead
+
+        e = wrap_angle(lam_meas - x_at[0])
+        self.last_innov = e
+        c = self.cfg
+        gate = min(max(10.0 * math.sqrt(0.0015 ** 2 + (x_at[1] * gap) ** 2), 0.05), c.innov_gate)
+        T = clamp(gap, 0.005, 0.3)
         if abs(e) > gate:
             self.gates_rejected += 1
             self.reject_streak += 1
-            if self.reject_streak >= self.cfg.reject_reset_streak:
-                # sustained rejects: the free-running state has diverged from
-                # the measurements — snap x1 to the measurement and zero the
-                # derivatives rather than coasting on a railed state
-                self.x[0] = lam_meas
-                self.x[1] = 0.0
-                self.x[2] = 0.0
-                self.t_meas = t_meas
-                self.reject_streak = 0
-            return False
-        self.reject_streak = 0
-        if gap > 0.067:   # >2 vision frames: stale disturbance info
-            self.x[2] *= math.exp(-gap / 0.5)
-        # pole-matched one-shot correction over the frame interval T, with the
-        # measurement-noise governor (AirSim close-range bbox jitter >> the
-        # harness model; scale gains down with the EMA innovation magnitude
-        # instead of railing x2/d)
-        T = clamp(gap, 0.005, 0.3)
-        a_innov = clamp(T / self.cfg.innov_tau, 0.0, 1.0)
-        self.innov_ema += a_innov * (abs(e) - self.innov_ema)
-        gain_scale = clamp(self.cfg.innov_noise_ref / max(self.innov_ema, 1e-6),
-                           self.cfg.innov_gain_floor, 1.0)
-        m = math.exp(-self.cfg.wo * T)
-        k1 = gain_scale * (1.0 - m ** 3)
-        k2 = gain_scale * 3.0 * (1.0 - m) ** 2 * (1.0 + m) / (2.0 * T)
-        k3 = gain_scale * (1.0 - m) ** 3 / (T * T)
-        # per-frame state-jump caps: K2*e can reach 3.9 rad/s in ONE frame —
-        # a single outlier rails x2 before any gate reacts
-        self.x[0] += k1 * e
-        self.x[1] = clamp(clamp(self.x[1] + k2 * e, self.x[1] - 0.35, self.x[1] + 0.35),
-                          -self.cfg.x2_max, self.cfg.x2_max)
-        self.x[2] = clamp(clamp(self.x[2] + k3 * e, self.x[2] - 1.5, self.x[2] + 1.5),
-                          -self.cfg.d_max, self.cfg.d_max)
+            if self.reject_streak < c.reject_reset_streak:
+                return False
+            x_at = [lam_meas, 0.0, 0.0]                        # re-init at the epoch
+            self.reject_streak = 0
+            self.last_gain_scale = 0.0
+        else:
+            self.reject_streak = 0
+            if gap > 0.067:
+                x_at[2] *= math.exp(-gap / 0.5)
+            a_innov = clamp(T / c.innov_tau, 0.0, 1.0)
+            self.innov_ema += a_innov * (abs(e) - self.innov_ema)
+            gs = clamp(c.innov_noise_ref / max(self.innov_ema, 1e-6), c.innov_gain_floor, 1.0)
+            self.last_gain_scale = gs
+            m = math.exp(-c.wo * T)
+            k1 = gs * (1.0 - m ** 3)
+            k2 = gs * 3.0 * (1.0 - m) ** 2 * (1.0 + m) / (2.0 * T)
+            k3 = gs * (1.0 - m) ** 3 / (T * T)
+            x_at[0] += k1 * e
+            x_at[1] = clamp(clamp(x_at[1] + k2 * e, x_at[1] - 0.35, x_at[1] + 0.35), -c.x2_max, c.x2_max)
+            x_at[2] = clamp(clamp(x_at[2] + k3 * e, x_at[2] - 1.5, x_at[2] + 1.5), -c.d_max, c.d_max)
+
+        x = list(x_at)
+        if in_history:
+            sk = self.hist[k]
+            sk["has_m"], sk["tm"], sk["xm"] = True, t_meas, list(x)
+            rem = (sk["t0"] + sk["dt"]) - t_meas
+            if rem > 1e-9:
+                x[0] += x[1] * rem
+                x[1] += (x[2] - sk["u"]) * rem
+            for n in range(1, len(self.hist) - k):          # intervals after k, oldest first
+                sn = self.hist[k + n]
+                sn["x0"] = list(x)
+                sn["has_m"] = False
+                x[0] += x[1] * sn["dt"]
+                x[1] += (x[2] - sn["u"]) * sn["dt"]
+            x[1] = clamp(x[1], -c.x2_max, c.x2_max)
+            x[2] = clamp(x[2], -c.d_max, c.d_max)
+        elif lead > 0.0:
+            x[0] -= x[1] * lead                              # back-date to t_state
+        elif lag_fb > 0.0:
+            x[0] += x[1] * lag_fb + 0.5 * (x[2] - self.u_last) * lag_fb ** 2
+            x[1] = clamp(x[1] + (x[2] - self.u_last) * lag_fb, -c.x2_max, c.x2_max)
+        self.x = np.array(x)
         self.t_meas = t_meas
         return True
 
     def step(self, dt: float, t_now: float, b0: float, a_M_perp: float):
-        """One IMU-rate tick: PURE predict (a_M measured, d held). Long stale
-        (> stale_hold_s without vision): relax d-hat toward 0."""
-        if not self.initialized:
+        """One IMU-rate tick: PURE predict (a_M measured, d held); records the interval."""
+        if not self.initialized or dt <= 0.0:
             self.t_state = t_now
             return
+        c = self.cfg
+        u = b0 * a_M_perp
+        self.u_last = u
+        self.hist.append({"t0": self.t_state, "dt": dt, "u": u, "x0": list(self.x),
+                          "has_m": False, "tm": 0.0, "xm": [0.0, 0.0, 0.0]})
+        while len(self.hist) > self.KHIST:
+            self.hist.popleft()
         x1, x2, x3 = self.x
-        dx3 = -x3 / self.cfg.tau_d_relax if (t_now - self.t_meas) > self.cfg.stale_hold_s else 0.0
+        dx3 = -x3 / c.tau_d_relax if (t_now - self.t_meas) > c.stale_hold_s else 0.0
         self.x[0] = x1 + x2 * dt
-        self.x[1] = clamp(x2 + (x3 - b0 * a_M_perp) * dt, -self.cfg.x2_max, self.cfg.x2_max)
-        self.x[2] = clamp(x3 + dx3 * dt, -self.cfg.d_max, self.cfg.d_max)
+        self.x[1] = clamp(x2 + (x3 - u) * dt, -c.x2_max, c.x2_max)
+        self.x[2] = clamp(x3 + dx3 * dt, -c.d_max, c.d_max)
         self.t_state = t_now
 
     @property
@@ -399,7 +454,14 @@ class GuidanceConfig:
     # --- endgame/noise guards (mirrors the C++ controller's close-range
     # lateral decay + v_pn_ref cap + K_apn_max_range; keyed on eta/b0 which
     # are the scale-free range proxies) ---
-    eta_gain_cap: float = 2.5    # 1/s, cap on eta used in the N*eta*lamdot/b0
+    eta_gain_cap: float = 2.5
+    vc_own_floor: float = 6.0    # m/s, floor on ownship-closing PN speed
+    apn_kr: float = 0.5          # scale-free APN bias gain: a_bias =
+                                 # (N/2)*kR*R_hat*(d_hat - 2*eta*lamdot),
+                                 # R_hat = Vc_own/eta (survey sim: 3.03m -> 0.05m
+                                 # vs 8 m/s^2 target; kR MUST clamp <= 1 — kR=2
+                                 # destabilizes). 0 disables.
+    apn_a_max: float = 3.0       # m/s^2 APN bias clamp    # 1/s, cap on eta used in the N*eta*lamdot/b0
                                  # gain: N*eta ~ N*Vc/R, uncapped it hits 16/s
                                  # inside 5 m and the attitude lag destabilizes
     eta_atten_lo: float = 1.0    # eta-keyed close attenuation: full authority
@@ -422,8 +484,8 @@ class GuidanceConfig:
     # pitch-over delivers maximally-corrupted detections while b0~0.02 makes
     # N*eta/b0 ~70x — full authority bang-bangs the attitude (AirSim camera-
     # guard aborts within 2s of airborne). Baseline N_eff range-schedule analog.
-    b0_auth_full: float = 0.10   # b0 at/above: full authority (~12 m)
-    b0_auth_floor: float = 0.15  # authority floor at long range
+    att_eta_on: float = 0.5      # 1/s, eta_ema at/above: full authority
+    att_eta_tau: float = 0.5     # s, authority-ramp eta EMA
     quarantine_s: float = 0.0    # s after reset: accept-but-ignore vision
                                  # (launch pitch-over +-0.5 rad outliers)
     # tangential pursuit
@@ -460,6 +522,20 @@ class GuidanceConfig:
     # width prior: b0 = s/L_nom. Same role as estimation.w_guess — a k error
     # scales N_eff (and Vc_est) by 1/k but corrupts no range gate.
     L_nom: float = 1.0
+    # ---- Scale-Free Terminal (SFT): tau-law axial + bearing-only vertical ----
+    # The W-prior error is a near-constant range-scale k; every r_est-keyed
+    # endgame quantity inherits k. SFT replaces the axial chain inside the
+    # terminal with the CONSTANT-DECELERATION ARRIVAL law expressed in the
+    # scale-free observables ONLY: Vc_des = 2*a_brk/eta (from Vc^2 = 2*a*R and
+    # eta = Vc/R — W cancels EXACTLY; eta measured, Vc_meas = ownship speed
+    # projected on the LOS, no vision scale anywhere). Trigger: eta >= eta_on
+    # (t_go <= 1/eta_on, scale-free). Vertical is already the bearing-only el
+    # channel in this allocation.
+    sft_enable: bool = False
+    sft_eta_on: float = 0.8      # 1/s terminal-phase entry (t_go <= 1.25 s)
+    sft_a_brk: float = 4.0       # m/s^2 design deceleration (slow terminal)
+    sft_k_ax: float = 1.5        # axial speed-loop gain
+    sft_a_ax_max: float = 8.0    # m/s^2 axial accel clamp
 
 
 @dataclass
@@ -498,6 +574,8 @@ class LesoGuidance:
         self._size_hist = []
         self._ang_hist = []
         self._t_reset = None
+        self._eta_ema = 0.0
+        self._vz_est = 0.0
 
     def reset(self, t_reset=None):
         self.leso_az = MultiRateLESO3(self.leso_cfg)
@@ -564,7 +642,8 @@ class LesoGuidance:
 
     # ---------------- one control tick (IMU rate) ----------------------------
     def compute_control(self, t_now: float, R_b2n: np.ndarray, a_world: np.ndarray,
-                        az_bore: float, v_fov_margin: float
+                        az_bore: float, v_fov_margin: float,
+                        vc_own: float = 0.0
                         ) -> tuple[np.ndarray, float, GuidanceDebug]:
         """Returns (body_rates, thrust_accel [m/s^2], debug).
 
@@ -575,6 +654,7 @@ class LesoGuidance:
         dbg = GuidanceDebug()
         dt = clamp(t_now - self._last_t, 0.001, 0.05) if self._last_t > 0 else 0.01
         self._last_t = t_now
+        self._vz_est += a_world[2] * dt
 
         az, el = self.leso_az.lam, self.leso_el.lam
         _, e_az_v, e_el_v = los_basis(az, el)
@@ -587,6 +667,7 @@ class LesoGuidance:
         self.leso_az.step(dt, t_now, b0, a_M_az)
         self.leso_el.step(dt, t_now, b0, a_M_el)
 
+        self._vc_own = vc_own
         dbg.b0 = b0
         dbg.eta = self.eta.eta_clamped
         # Vc = eta*R; R ~ L_nom/(b0) * (W_true/L_nom)... with b0 = s/L_nom and
@@ -616,10 +697,17 @@ class LesoGuidance:
             n_eff = N - (N - self.cfg.N_low) * clamp(
                 (abs(x2) - self.cfg.N_ldot_lo) /
                 max(self.cfg.N_ldot_hi - self.cfg.N_ldot_lo, 1e-6), 0.0, 1.0)
-            # endgame gain guard: cap the eta in N*eta (uncapped N*eta = N*Vc/R
-            # reaches 16/s inside 5 m -> attitude-lag instability)
-            eta_g = min(dbg.eta, self.cfg.eta_gain_cap)
-            a_pn = n_eff * eta_g * x2 / max(b0, 1e-6)
+            # OWN-KINEMATIC PN product (survey 2026-11-20): a = N*Vc_own*lam_dot
+            # — eta_hat/b0 (vision scale) leave the law entirely; k_own in
+            # [0.6,1.6] keeps N_eff in the stability corridor by construction
+            v_pn = max(self._vc_own, self.cfg.vc_own_floor)
+            a_pn = n_eff * v_pn * x2
+            # scale-free APN bias (orbit-lead compensation, W-free)
+            if self.cfg.apn_kr > 0.0 and dbg.eta > 0.3:
+                r_hat = v_pn / max(dbg.eta, 1e-3)
+                a_bias = 0.5 * n_eff * self.cfg.apn_kr * r_hat * \
+                    clamp(leso.d_hat - 2.0 * dbg.eta * leso.lam_dot, -4.0, 4.0)
+                a_pn += clamp(a_bias, -self.cfg.apn_a_max, self.cfg.apn_a_max)
             # d-hat feedforward: gated on b0 (close range — the observer's x3
             # noise divided by a small b0 explodes at range) and clamped in
             # ACCELERATION units (the doc's d_max clamp in rad/s^2 is
@@ -648,8 +736,9 @@ class LesoGuidance:
         t0 = math.sin(math.radians(self.cfg.bank_taper_start_deg))
         t1 = math.sin(math.radians(self.cfg.bank_taper_end_deg))
         dbg.att_bank = clamp((t1 - bank_sin) / max(t1 - t0, 1e-6), 0.0, 1.0)
-        att_far = self.cfg.b0_auth_floor + (1.0 - self.cfg.b0_auth_floor) * \
-            clamp(b0 / max(self.cfg.b0_auth_full, 1e-6), 0.0, 1.0)
+        a_e = clamp(dt / max(self.cfg.att_eta_tau, 1e-3), 0.0, 1.0)
+        self._eta_ema += a_e * (dbg.eta - self._eta_ema)
+        att_far = 0.15 + 0.85 * clamp(self._eta_ema / max(self.cfg.att_eta_on, 1e-6), 0.0, 1.0)
         att = att_eta * att_stale * att_far * dbg.att_bank
         dbg.a_az = clamp(channel(self.leso_az, self.cfg.N_az),
                          -self.cfg.a_lat_max, self.cfg.a_lat_max) * att
@@ -663,18 +752,35 @@ class LesoGuidance:
         # tangential pursuit: maneuverability speed cap + terminal floor, with
         # the vFOV protection and stale taper
         margin = clamp(v_fov_margin, 0.05, 1.0) * att_stale
-        r_est = self.cfg.L_nom / max(b0, 1e-6)      # scale-consistent proxy
-        tilt_cap_term = math.radians(min(self.cfg.max_tilt_terminal_deg, 89.0))
-        v_des_eff = min(self.cfg.v_des,
-                        self.cfg.turn_radius_cap_factor *
-                        math.sqrt(G0 * math.tan(tilt_cap_term) * clamp(r_est, 1.0, 500.0)))
-        if b0 > self.cfg.terminal_b0:
-            v_des_eff = max(v_des_eff, min(self.cfg.terminal_floor, self.cfg.v_des))
-        dbg.a_R = clamp(self.cfg.k_pursuit * (v_des_eff - dbg.vc_est),
-                        -self.cfg.a_pursuit_max, self.cfg.a_pursuit_max) * margin
+        if self.cfg.sft_enable and self.eta.initialized and dbg.eta >= self.cfg.sft_eta_on:
+            # SCALE-FREE TERMINAL: constant-deceleration arrival law in pure
+            # scale-free observables. vc_meas is the OWNSHIP closing speed
+            # (passed in; IMU/GPS-derived — no vision scale); target-closing
+            # deficit is absorbed by the speed loop's integrator-like action
+            # through eta feedback (eta rises if closure lags the law).
+            vc_des = min(self.cfg.v_des, 2.0 * self.cfg.sft_a_brk / max(dbg.eta, 1e-3))
+            dbg.a_R = clamp(self.cfg.sft_k_ax * (vc_des - self._vc_own),
+                            -self.cfg.sft_a_ax_max, self.cfg.sft_a_ax_max) * att_stale
+        else:
+            r_est = self.cfg.L_nom / max(b0, 1e-6)      # scale-consistent proxy
+            tilt_cap_term = math.radians(min(self.cfg.max_tilt_terminal_deg, 89.0))
+            v_des_eff = min(self.cfg.v_des,
+                            self.cfg.turn_radius_cap_factor *
+                            math.sqrt(G0 * math.tan(tilt_cap_term) * clamp(r_est, 1.0, 500.0)))
+            if b0 > self.cfg.terminal_b0:
+                v_des_eff = max(v_des_eff, min(self.cfg.terminal_floor, self.cfg.v_des))
+            dbg.a_R = clamp(self.cfg.k_pursuit * (v_des_eff - dbg.vc_est),
+                            -self.cfg.a_pursuit_max, self.cfg.a_pursuit_max) * margin
 
         e_r, e_az, e_el = los_basis(az, el)
         a_cmd = dbg.a_R * e_r + dbg.a_az * e_az + dbg.a_el * e_el
+        # SFT vertical ride-the-LOS: steer the command's vertical component
+        # toward Vc_own*sin(el) (measured geometry — simultaneous arrival by
+        # construction; mirrors the C++ v_z_des override)
+        if self.cfg.sft_enable and dbg.eta >= self.cfg.sft_eta_on and self._vc_own > 1.0:
+            vz_des = clamp(self._vc_own * math.sin(el), -12.0, 12.0)
+            vz_err = vz_des - self._vz_est
+            a_cmd = a_cmd + np.array([0.0, 0.0, clamp(2.0 * vz_err, -8.0, 8.0)])
         f_cmd = a_cmd + np.array([0.0, 0.0, G0])     # specific force (gravity off)
         f_max = self.cfg.a_load_max_g * G0
         fn = float(np.linalg.norm(f_cmd))
