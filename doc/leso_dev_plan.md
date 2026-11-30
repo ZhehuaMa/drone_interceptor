@@ -815,3 +815,38 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 **冒烟批 `final6`(重建后的仿真器插件、拦截节点、跟踪器,4 架次,限速关)**:4/4 命中并返航,无丢帧、无云台 RPC 错误,`batch_qc` 4/4 干净;撞前脱靶 0.15 / 0.26 / 0.37 / 0.36 m,都在已知的架次间散布(0.03–0.41 m)内。4 架次里有 2 架是"高脱靶"一族(从原点上方 0.33 m 掠过,与 `final5_r10` 的 0.37 m 同类),所以小样本的臂均值不要直接比。
 
 **仍未查清**:架次间撞前脱靶的散布由什么决定;`bbp_off` 那批为什么离群。
+
+#### P7 续 26: 接上 `leso.el_term_max`、去掉宽度估计依赖、桥自己从框推视线、载具灯光 RPC 不再崩溃;桥的相机内参改成与拦截器同一套参数(2026-11-30)
+
+**来源**:续 25 末尾审计列出的三项,加上用户要求对齐真机(桥不应依赖跟踪器算的 `/fpv/target_los`)。
+
+**1. `leso.el_term_max` 接上**:此前节点声明了它却从未读入成员变量(yaml 值被静默忽略;值恰好等于默认 3.0,一直没有行为影响)。现在读入 `leso_el_term_max_`、校验(有限且 ≥ 0,否则 `std::invalid_argument`)、写入 `[LESO-CFG]`(`elTermMax=`)。它只在**非** `vertical_pn` 路径的"附加垂直项"里起作用(`advanced_hybrid_controller.h` 的 clamp);验收 profile 是 `vertical_pn: True`,所以对验收飞行没有影响。测试:新增 `test/controller_leso_el_term_test.cpp`(上限随参数、只限幅不缩放、对称、`vertical_pn` 下不起作用);`test/leso_params_consistency_test.py` 加静态检查"每个声明的参数都要被 `get_parameter` 读回"——对改动前的源码复跑,恰好只抓到 `leso.el_term_max`。
+
+**2. `leso.use_estimator_width` 删除**(连同成员、日志字段 `estW=`、yaml 键、任务脚本 profile 里的键;`LesoOutput::vc_est` 这个没人读的宽度缩放量一并删掉)。验收 profile 本来就是 `use_estimator_width: False` + `w_guess` 1.3 + `freeze_width`,所以 L_nom 前后都是 1.3,行为不变。LESO 栈里**唯一**还用到宽度的地方是观测器已知输入的尺度 b0 = s/L_nom(≈ 1/R)和默认关闭的 d̂ 前馈门;主导引律(PN×Vc_own、APN 偏置的 r_hat = Vc/η、SFT)与宽度无关。考虑过换成尺度无关的 b0 = η/Vc_own,**没有采用**:在 134 架次录音上与真值 1/R 比较(按距离 >35 / 15–35 / 5–15 / <5 m 分段),s/L_nom 的误差中位是 +5% / −6% / −22% / −54%,η/Vc_own 是 +37% / −28% / −33% / −86%——η 滤波在远处有启动瞬态、近处跟不上 η² 增长。`leso_guidance.h` 头部注明 Python 镜像里的 `k_pursuit`/`vc_est` 轴向链是原型独有的。
+
+**3. 桥的云台环视线改为桥自己从框推**(apm_bridge,最大的一项):
+- 此前桥订阅 `/fpv/target_los`;仿真里它是 AirSim 跟踪器用图像**采集时刻真值位姿**算的,真机跟踪器用的是**最近的 `/fpv/gimbal` 样本**——同一条链路仿真和真机走的不是一条路。现在桥订阅 `/fpv/target_bbox`,用自己发在 `/fpv/gimbal` 上的姿态里时间戳最近的样本读框,推导逐式照搬真机跟踪器(`drone_tracker/src/hybrid_tracker/target_los.h`、`rotation_history.h`),落在 `apm_bridge/include/target_los.h`。
+- 数值:`target_los_test` 260 项(沿用跟踪器的金标值);把桥的 C++ 实现和 Python 参考实现在 5 架次录音上逐步对比,角度差 5e-13 rad,角速度差 ≤ 1.2e-5 rad/s(来自 CSV 戳的舍入)。飞行录音上(`tools/airsim_diag/los_compare.py`,`boxlos1`+`boxlos2` 共 20 架次、9113 个有效框):桥推的角与跟踪器发的角逐框相等(差 0.0),有效性判定 0 处不一致;角速度差中位 0.006–0.007 rad/s、p95 0.07–0.08 rad/s(最近样本对采集位姿),最大 7–9 rad/s 全在过靶之后。框的到达延迟(到达到戳)中位约 90 ms、p99 140–150 ms,在 `gimbal.los_timeout` 0.5 s 之内。
+- **重锚定标记**(独立评审揪出,成立):跟踪器被 YOLO 拉回时会把**它自己的**视线角速度清零再发出去;桥改为自己推之后看不到这件事,框的跳变会被当成几帧角速度尖峰。现在两个跟踪器在重锚定后的第一个框上写 `Detection2D.id = "reanchored"`,桥见到就把角速度滤波从零开始(`airsim_tracker_node.py` 的 `publish_detections(..., reanchored=)`,真机 `drone_tracker/src/target_observation.h` 一行)。桥的节点测试实测:俯仰视线以 0.3 rad/s 运动、框一次跳 0.12 rad 时,不打标记云台俯仰角速度指令从 120 爬到约 260(0.1°/s)并持续约 0.3 s,打标记则降到约 100 再慢慢恢复。真机跟踪器那一行在本机用主机 g++ 编译并运行了它的 `target_los_tests`(365 项检查;去掉该行则 1 项按预期失败);整个跟踪器节点需要 CUDA/VPI,本机没有编译。
+- **相机内参**(用户要求与 drone_interceptor 保持一致):桥最初用的是 `gimbal.camera_fx_px` 这类像素值参数,已改成拦截器那套 `camera.width_px` / `camera.height_px` / `camera.fov_deg`(算 fx = fy = (W/2)/tan(fov/2),主点在图像中心)或 `camera.intrinsics`(9 元素行主序 K,直接用,两者都设时优先),规则、默认值、报错文案逐字照搬 `resolve_camera_intrinsics()`,`include/camera_intrinsics.h`;`camera_intrinsics_test` 42 项,7 个故意引入的缺陷全部被抓到;节点级测试覆盖 6 种无效配置都拒绝启动。**与拦截器有一处有意的不同**:桥只在云台跟踪目标时才要求内参有效(固定俯仰相机或没有云台时参数照常声明但不检查),拦截器任何时候都要。两份桥 yaml:仿真 1536×960 / 72°;真机 960×960 + K(fx = fy = 1098.3981693,按 `balloon_tracker_params.yaml` 的 6.0 mm / 3.45 µm / 1520→960 算出,须与跟踪器启动日志 `Camera Intrinsics:` 一致)。
+- 测试工具的坑(各花了几轮):`gimbal_node_test.py` 原来发给假飞控的 0x10 帧只有 22 字节,节点要求 ≥24 字节,一直被整帧丢弃——以前无所谓,现在桥要靠它合成并发布 `/fpv/gimbal`,所以改成完整 24 字节(带水平姿态);我自己中断过的诊断脚本留下了两个桥节点进程在同一 ROS domain 上,把节点测试搅得忽过忽不过,清掉后 3/3 稳定。
+- 仍然发布 `/fpv/target_los` 的地方:两个跟踪器(验收任务脚本还读它做视觉标定和轨迹记录列;台架的 `fake_bbox_publisher.py` 已不再发)。桥不再订阅。
+
+**4. 载具灯光 RPC**(`simSetVehicleLightVisibility` / `simSetVehicleLightIntensity`):它们绕过 RPC 层的载具检查,直接在 Unreal 模块里对空指针解引用(未知载具名在 `WorldSimApi`,未知灯名在游戏线程上的 `PawnSimApi`)。修复:`WorldSimApi::requiredVehicle()`(与 `simGetImages` 共用)和 `PawnSimApi::requiredLight()` 在 RPC 线程上查,查不到抛 `std::invalid_argument`。`camera_rpc_names_check.py` 加了这两项:未知载具、未知灯名都被拒且点名;临时在 `settings.json` 里给 Copter 配了一个灯验证合法调用返回 `True`(14/14),随后原样恢复设置(md5 `345b906a…`);最后重建插件、重启 UE 后复查:名字检查通过、相机指令 11/11、传送竞态 20/20。AirSim 自带的 C++ 客户端绑定发这两个调用时漏发灯名(上游问题),只在文档里记了一句。
+
+**验证飞行**(验收命令原样;精度一律看撞前指标,见续 25):
+
+| 批次 | 桥 | 命中 / 返航 | 撞前脱靶 中位(p90,最大) | 过靶垂直偏移 | 相机指向误差中位 |
+|---|---|---|---|---|---|
+| `boxlos1` | 框推视线,像素内参参数 | 10/10 / 10 | 0.21 m(0.30,0.36) | −0.17 m | 1.50° |
+| `boxlos2` | 同上,`camera.*` 参数 | 10/10 / 10 | 0.29 m(0.37,0.37) | −0.19 m | 1.61° |
+| 交错 `losold` | 提交版桥(订阅 `/fpv/target_los`),3 架 | 3/3 / 3 | 0.10 / 0.18 / 0.36 m | −0.18 m | 1.47° |
+| 交错 `losnew` | 最终代码(含重锚定标记),3 架 | 3/3 / 3 | 0.04 / 0.15 / 0.35 m | −0.15 m | 1.66° |
+
+- `batch_qc`:四个批次全部 0 次框跳变、0 个 RC 回退帧、返航无 XY 失效区段。
+- `boxlos1`/`boxlos2` 的撞前脱靶处在旧桥各批次(10 架一批:0.13–0.25 m;`final6` 4 架 0.29 m)的上沿,单看分不清是桥的代价还是批间散布,所以做了交错对比(同一 UE 实例逐对交替,每对内先后顺序交替;原计划 15 对,3 对后用户要求无问题即提前结束)。**3 对里新桥的撞前脱靶都不大于旧桥**(0.04 对 0.10、0.15 对 0.18、0.35 对 0.36;均值 0.18 对 0.21 m),第 3 对两臂同时偏大——说明 `boxlos2` 的 0.29 m 是会话级的散布,两臂都有,不是桥改动带来的。3 对只够排除明显退化,不够定论小差异。
+- 相机指向(发射后 3 s 到过靶,`tools/airsim_diag/pointing.py`):新桥两批 1.50° / 1.61°,旧桥五批 1.45°–1.54°,交错里 1.66° 对 1.47°;相机角速度抖动相同。云台环本身没有变差。
+
+**独立评审**(2 个评审 + 10 个复核,只读):10 条发现,4 条成立、6 条被驳回(其中 5 条是复核期间已按建议改掉)。成立的重要一条就是上面的重锚定标记;其余是 ROS 时钟回拨时桥没有一并清角速度(已改)、台架假目标发布器还在发没人读的 `/fpv/target_los` 且默认图像尺寸与桥的真机 camera 段不一致(已去掉发布、写明约束),以及拦截器里原有的 `[DBG]` 临时日志不加锁读估计器宽度(只影响日志,未动)。
+
+**未改、留给用户定的**:`/fpv/target_los` 话题本身(两个跟踪器仍在发;任务脚本只在目标**悬停**的任务里用它做视觉标定,验收场景是 orbit,从不调用,所以验收结果里一直是 `visual n/a`,这个话题在验收链路里只剩轨迹记录的两列);桥是否也应像拦截器那样无条件要求内参;真机 camera 段的取值请对照跟踪器启动日志确认;`airsim_intercept_mission_unittest.py::test_yaml_uses_existing_range_and_mode_validation` 在改动前就失败(与参数范围有关)。
