@@ -1,6 +1,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <optional>
 
 #include "../src/camera_pose_history.h"
 
@@ -43,4 +44,25 @@ int main()
         require(history.add(2 + .01 * i, first));
     require(!history.at(2));
     require(history.at(3).has_value());
+
+    // A box is de-rotated with the stream at the box's stamp - no tracker publishes a camera
+    // pose with its boxes. Between two samples that is the slerp of the two; the first sample
+    // after the box is still to arrive, so only what is known may be used.
+    {
+        CameraPoseHistory stream;
+        const Eigen::Quaterniond a(Eigen::AngleAxisd(.2, Eigen::Vector3d::UnitY()));
+        const Eigen::Quaterniond b(Eigen::AngleAxisd(.9, Eigen::Vector3d::UnitY()));
+        require(stream.add(1, a));
+        require(stream.at(1.01)->angularDistance(a) < 1e-12);                // the sample after the box has not arrived yet: the newest pose stands in
+        require(stream.add(1.05, b));
+        require(stream.at(1.01)->angularDistance(a.slerp(.2, b)) < 1e-12);   // now the slerp of the two
+        require(stream.at(1.05)->angularDistance(b) < 1e-12);
+        require(stream.at(1.06)->angularDistance(b) < 1e-12);                // the hold margin
+        require(stream.at(1.5) == std::nullopt);
+        // the de-rotation is exact: a target fixed in the world seen by a camera at that pose
+        const Eigen::Vector3d fixed_target(100, 0, 20);
+        const Eigen::Vector3d ray = a.conjugate() * fixed_target.normalized();
+        require(((*stream.at(1)) * ray - fixed_target.normalized()).norm() < 1e-10);
+    }
+    return 0;
 }
