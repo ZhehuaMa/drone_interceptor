@@ -354,6 +354,7 @@ private:
     Eigen::Vector3d dv_own_accum_ = Eigen::Vector3d::Zero();       // ∫(R(f-b)-g)dt since last cam frame
     Eigen::Vector3d last_dv_own_ = Eigen::Vector3d::Zero();        // last drained camera window
     Eigen::Vector3d latest_a_world_ = Eigen::Vector3d::Zero();     // latest gravity-corrected world accel (LESO a_M⊥ source)
+    double latest_f_axis_ = std::numeric_limits<double>::quiet_NaN();  // accelerometer specific force along body up (m/s^2), guarded by odom_mtx_
     // Output smoothing of the estimator's RELATIVE velocity (Fix B): EMA before it drives guidance.
     Eigen::Vector3d target_vel_smoothed_ = Eigen::Vector3d::Zero();
     bool has_target_vel_smoothed_ = false;
@@ -404,7 +405,11 @@ private:
     double launch_max_duration_ = 3.0;
     double launch_accel_ = 8.0;
     double launch_max_tilt_deg_ = 35.0;
+    double launch_release_accel_ = 2.0;    // m/s^2, body-axis acceleration that says the latch has let go (0: not detected)
+    double launch_release_debounce_ = 0.02;  // s, it must stay above that for this long
     bool   launch_stall_warned_ = false;   // the "launch boost timed out" warning went out for this launch
+    bool   launch_boost_armed_ = false;    // this mission armed the held boost: its end is logged once, even if it ends inside its first tick
+    bool   launch_end_logged_ = false;
     // Collision detection (AirSim/real HW only): a gyro spike vs the
     // last commanded body rate signals physical contact -> intercept success -> COMPLETED. Gated on
     // !use_simulation_: the ROS2 Python sim has ground-truth range and judges intercept externally.

@@ -39,6 +39,14 @@ interceptor_node_relative_imm_ukf:
       d_ff_gain: 0.0
       att_eta_on: 0.5          # 1/s: normal-channel authority ramps 0.15 -> 1 as the
       att_eta_tau: 0.5         #   EMA'd optical expansion rises to this (scale-free)
+      # Latch launch only (launch.attitude_hold: true), azimuth channel; ignored otherwise. A craft
+      # that leaves a latch has the target's lateral motion against it from its first free tick: with
+      # the two schedules above the cross-track error of a 3 m/s orbit grows to 5.9 m by t+3.6 s (the
+      # quarantine law under-commands, then the authority ramps up from 15 %) and is worked off late
+      # and fast; with both floors at these values it stops growing at t+2.4 s (4.3 m). AirSim 2026-12-03, latch-only boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights) without. Set
+      # both to 0.15 / 0.4 (and rail_quarantine_pn false) for the former law.
+      rail_att_floor_az: 1.0     # azimuth-channel authority floor in place of the ramp's 0.15 start
+      rail_atten_floor_az: 0.7   # azimuth-channel eta-keyed close-attenuation floor (atten_floor otherwise)
       el_term_max: 3.0
 
     # Accelerometer bias in body frame, subtracted before the strapdown preintegration
@@ -81,21 +89,49 @@ interceptor_node_relative_imm_ukf:
     # suppress takeoff.
     launch:
       enable: true
-      # attitude_hold (a latched rail): the craft leaves the rail in the attitude it was
-      # mounted in, and the launch vibration must not reach the tracker as attitude motion.
-      # While the boost lasts the whole body attitude is held where it was at the mission
-      # start (independent of camera angle) and the thrust is thrust_g; guidance (tilt and
-      # thrust) takes over
-      # when the boost ends. Independent of the launch inclination.
+      # attitude_hold (a latched launcher): the craft is held on a latch in the attitude it was
+      # mounted in. The boost's one job is to get it off that latch, nothing more:
+      #   while the latch holds : the whole body attitude is held where it was at the mission
+      #                           start (independent of camera angle, so the launch vibration does
+      #                           not reach the tracker as attitude motion) and the thrust is
+      #                           thrust_g along the body axis, at any launch inclination;
+      #   the moment it lets go : the guidance owns thrust, tilt and lateral motion, as in an
+      #                           airborne launch. The release is read from the accelerometer: on
+      #                           the latch the craft does not move, so the specific force along
+      #                           the body up axis is g cos(tilt) however hard the motors push;
+      #                           once free it rises by the craft's own axial acceleration. Above
+      #                           release_accel for release_debounce = released.
       # false = the former behaviour, for a tray the craft merely lies on (the AirSim launcher,
       # which has no latch: the craft would slide back down it): pitch toward the target in the
       # boresight plane, the thrust direction within max_tilt_deg of vertical, accel as the
       # vertical floor. The AirSim acceptance profile sets it false.
       attitude_hold: true
-      thrust_g: 4.0          # thrust-to-weight along the body axis while boosting (attitude_hold): set with margin above what the latch needs (e.g. >=1.15x the latch threshold so thrust-model error cannot keep it latched to max_duration); guidance thrust resumes when boost ends
-      exit_speed: 5.0        # m/s, speed that ends the boost: along the launch axis or of climb rate (attitude_hold), else climb rate alone. With attitude_hold, set to AT LEAST the rail exit speed sqrt(2*g*(thrust_g - cos(tilt))*L) (at 44 deg and 2.5 g, 3 m/s is already reached in 0.26 m of rail) and/or set min_duration so pitch-over does not start on the rail
-      min_duration: 0.0      # s, minimum boost duration before exit_speed can end it (attitude_hold only; 0 = off, must be < max_duration): set above latch-release + rail-transit time if exit_speed is lower than rail exit speed
-      max_duration: 2.0      # s, safety timeout (if reached under attitude_hold while still below exit_speed, node warns once and hands over to guidance)
+      thrust_g: 4.0          # thrust-to-weight along the body axis while the latch holds: set with margin above what the latch needs (e.g. >=1.15x the latch threshold, so thrust-model error cannot keep it latched until max_duration)
+      # Latch release seen in the accelerometer: body-axis acceleration (specific force along body up
+      # minus g cos(tilt)) above which the latch is open. Two things bound it on a real launcher:
+      #   below: what the accelerometer reads WHILE THE LATCH HOLDS at the boost thrust (vibration,
+      #     the craft rocking on a compliant clip, accel bias/scale error). The debounce only rejects
+      #     excursions shorter than itself: a clip springy enough to ring along the axis (roughly
+      #     10-15 Hz, a few mm of travel under the boost thrust) reads above the threshold for longer
+      #     than 20 ms while still latched, and the boost would end on the latch. Measure it on the
+      #     BENCH with the craft on its latch (nothing flies): the bench profile has launch.enable
+      #     false, so run a copy with enable and attitude_hold true and release_accel above anything
+      #     possible; its "Launch boost timed out" warning prints the range "while the latch held".
+      #     Put release_accel above its upper end.
+      #   above: the craft's steady acceleration once free, (thrust_g - cos(launch tilt)) * g. With
+      #     thrust_g 4 and a 43 deg tilt that is 32 m/s^2; thrust_g 0.85 on a near-vertical latch
+      #     would give 1.1 and the detector could never fire (the speed fallback would).
+      # AirSim 2026-12-03 (rigid latch): 0 +-0.04 m/s^2 on the latch for 0.45 s at a commanded 4 g,
+      # then 1.7 / 7.2 m/s^2 on consecutive IMU frames; the boost ended 17-22 ms after the latch
+      # opened. 0 = detector off (exit_speed alone ends the boost).
+      release_accel: 2.0
+      # s, release_accel must persist this long (control-tick resolution, must be < max_duration):
+      # one vibration spike is not a release; a ring is not, only if its positive half-wave is
+      # shorter than this. 0 = the first tick above the threshold.
+      release_debounce: 0.02
+      exit_speed: 5.0        # m/s, FALLBACK for a launch that reaches the controller without an accelerometer reading above release_accel: the boost then ends at this speed along the launch axis or of climb rate
+      min_duration: 0.0      # s, the fallback exit_speed rule counts only from this long after the first tick (0 = off, must be < max_duration); the latch release is never delayed by it
+      max_duration: 2.0      # s, safety timeout: reached with the latch still closed -> the node warns once and hands over to guidance
       accel: 8.0             # m/s^2, minimum vertical accel while boosting (only without attitude_hold)
       max_tilt_deg: 35.0     # deg, thrust direction's tilt from vertical while boosting (only without attitude_hold)
 
@@ -169,6 +205,12 @@ interceptor_node_relative_imm_ukf:
       # braking on a stable approach; estimates of current target motion can still aid guidance.
       v_des: 20.0  # m/s, ceiling for both cruise and the terminal floor
       use_imu_axial_speed: true   # Short-horizon IMU speed aiding; no odometry input
+      # Latch launch only (launch.attitude_hold: true): while the observer is still in its launch
+      # quarantine the former lateral law runs with the observer's navigation constant and the craft's
+      # own closing speed (floored at v_pn_ref). Its two schedules (N_eff 2.0 beyond 50 m, v_pn_ref)
+      # were tuned for the tray launch; they let the cross-track error of a 3 m/s orbit grow for
+      # another second after the latch opens. AirSim 2026-12-03, latch-only boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights) without. false = the former law.
+      rail_quarantine_pn: true
       target_axial_feedforward_limit: 3.0  # m/s, optional IMU+UKF target-speed compensation;
                                            # reject estimates outside +/-limit instead of clipping.
                                            # 0 disables; common hover/orbit profile uses 3.
