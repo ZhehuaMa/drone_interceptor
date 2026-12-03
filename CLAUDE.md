@@ -55,7 +55,7 @@ camera_pose_history.h                  — timestamped camera orientation ring b
 ```
 
 - **Estimator stack** (`relative_imm_ukf.h`, header-only): 10D relative state `[r(3) v_rel(3) a_t(3) W(1)]` in a gravity-aligned world frame; IMM over 3 motion models (Singer, coordinated turn, rotor — accel-relaxation, no drag), each a UKF with robust Cholesky; monocular pinhole `[u, v, size]` measurements plus linear radar `[r, v_rel]` updates; ego-motion from IMU strapdown preintegration (odometry-free).
-- **Controller** (`advanced_hybrid_controller.h`, header-only): PN + IBVS with FOV keep-in-frame guard, axial jerk limit, terminal speed floor, close-range lateral decay, and a ground-launch thrust boost (armed when a mission starts below `launch.trigger_altitude`; enforces `launch.accel` with a tilt cap until `launch.exit_speed` is reached).
+- **Controller** (`advanced_hybrid_controller.h`, header-only): PN + IBVS with FOV keep-in-frame guard, axial jerk limit, terminal speed floor, close-range lateral decay, and a ground-launch boost (armed when the bridge's landed state is ON_GROUND at the mission trigger; a thrust floor until `launch.exit_speed` is reached or `launch.max_duration` passes). Two behaviours while it lasts: `launch.attitude_hold: true` (a latched rail) holds the attitude of the mission's first tick as a whole (the rotation back to it, whatever the camera boresight) and fixes the thrust at `launch.thrust_g` of thrust-to-weight along the body axis (the guidance's vertical demand is not followed until the boost ends), ending at `exit_speed` along the launch axis or of climb rate, not before `launch.min_duration`; `false` (the AirSim tray) pitches toward the target within `launch.max_tilt_deg` of vertical under `launch.accel` of vertical acceleration. `test/controller_launch_hold_test.cpp` pins the first, `controller_thrust_test.cpp` the second.
 - **Node** (`interceptor_node_relative_imm_ukf.{h,cpp}`): ROS wiring, parameter load/validate, radar relay pairing/handover/re-anchor, mission state machine, capture/brake/coast logic, control timer.
 - **Radar relay** (optional, `radar.enable`, off by default): `/fpv/radar/target` + `/fpv/radar/interceptor` (`nav_msgs/Odometry`, world ENU, `header.stamp` = measurement epoch) are differenced into a relative `[r, v_rel]` linear UKF update, giving mid-course guidance while the target is still outside the camera FOV. On visual acquisition the target width is fixed from `bbox_size * r_radar / focal` and locked, anchoring the monocular terminal range. Producer is `airsim_tracker/radar_relay_node.py`. Full contract in `AGENTS.md`.
 - **Control flow**: vision bbox → relative-state IMM-UKF → guidance (PN mid-course, IBVS/FOV-guarded terminal) → `quadrotor_msgs::ControlCommand` = `collective_thrust` + body rates `[omega_x, omega_y, omega_z]`, published on `/fpv/control_command` at ~50 Hz.
@@ -75,7 +75,13 @@ ROS2 topics (overridable via `topics.*` params): subs `/mavros/imu/data`, `/fpv/
 - **Acceptance-scenario launch timing is fixed** (user decision 2026-11-26): first command =
   full pitch-over rate, launcher released on it. Keep `control.launch_rate_delay_s` /
   `launch_rate_ramp_s` and the mission script's `--launcher-release-delay` at 0 in the AirSim
-  profile. Launch-phase attitude failures (body jams in / is snapped by the tray, FC attitude
+  profile, and `launch.attitude_hold` false there (the mission script's profile sets it: on
+  the unlatched tray the thrust along the tray normal lets the craft slide back down it —
+  the 11-26 rate-ramp test doubled that slide and lost 2 of 14 flights to launch-phase
+  attitude deviations (one of them to the tray);
+  `--launch-attitude-hold` flies the held boost, with `--launcher-release-delay` standing
+  in for a latch).
+  Launch-phase attitude failures (body jams in / is snapped by the tray, FC attitude
   8-37 deg off for the rest of the flight) are a simulator effect: diagnose with
   `tools/airsim_diag/launch_health.py`, fix in the simulator/FC, not by re-timing the launch.
 - **UE memory**: the off-screen editor grows ~50 GB over a day; restart it (with the ABSOLUTE

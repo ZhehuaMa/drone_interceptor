@@ -41,8 +41,14 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
 - **Odometry-free**: ego-motion from IMU only; the controller's lateral observability dither provides the
   parallax baseline that makes monocular depth/scale observable
 - **Controller**: PN (proportional navigation) + IBVS, FOV keep-in-frame guard, soft-start ramp, axial jerk limit,
-  ground-launch boost (`launch.*` params: min vertical accel + tilt cap from a ground trigger until the
-  initial climb speed is built; altitude comes from `topics.altitude`, absent data = airborne behavior)
+  ground-launch boost (`launch.*` params: a thrust floor from a ground trigger — the bridge's landed state
+  is ON_GROUND at the mission trigger — until `launch.exit_speed` is reached or `launch.max_duration`
+  passes; `launch.attitude_hold: true` (a latched rail) holds the attitude of the mission's first tick
+  as a whole (the rotation back to it, whatever the camera boresight) and fixes the thrust at
+  `launch.thrust_g` of thrust-to-weight along the body axis - the guidance's own vertical demand is
+  not followed until the boost ends - , ending at `exit_speed` along the launch axis or of climb
+  rate (not before `launch.min_duration`); `false` (the AirSim tray) pitches toward the target
+  within `launch.max_tilt_deg` of vertical under `launch.accel` of vertical acceleration)
 - **Observability dither close-gates** (3 conditions, ALL must hold to dither): estimated range >
   `controller.dither_min_range`; bbox < `controller.dither_max_bbox` px (direct observable,
   immune to the (W, range) scale error that blinds the range gate — a large bbox = good size-SNR /
@@ -233,7 +239,13 @@ Keep architecture-specific build/install/log outputs outside the source tree.
 - Acceptance-scenario launch timing is fixed (user decision 2026-11-26): first command = full
   pitch-over rate, launcher released on it. Keep `control.launch_rate_delay_s` /
   `launch_rate_ramp_s` and the mission script's `--launcher-release-delay` at 0 in the AirSim
-  profile. Launch-phase attitude failures (FC attitude 8-52 deg off for the rest of the
+  profile, and `launch.attitude_hold` false there (the mission script's profile sets it: on
+  the unlatched tray the thrust along the tray normal lets the craft slide back down it —
+  the 11-26 rate-ramp test doubled that slide and lost 2 of 14 flights to launch-phase
+  attitude deviations (one of them to the tray);
+  `--launch-attitude-hold` flies the held boost, with `--launcher-release-delay` standing
+  in for a latch).
+  Launch-phase attitude failures (FC attitude 8-52 deg off for the rest of the
   flight) come from the simulator side of the chain, not from the timing: diagnose with
   `tools/airsim_diag/launch_health.py` and `gyro_holds.py`, fix in the simulator/FC, never by
   re-timing the launch.

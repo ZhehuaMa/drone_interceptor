@@ -74,17 +74,30 @@ interceptor_node_relative_imm_ukf:
       # detect a ground launch. Absent/stale -> treated as airborne (behavior unchanged).
       extended_state: "/mavros/extended_state"
 
-    # Ground-launch boost: a mission triggered while landed climbs with at least launch.accel
-    # until exit_speed is reached (a reasonable initial climb velocity) or max_duration
-    # elapses. Tilt is capped so the boost stays near-vertical. Airborne triggers (e.g. RC
-    # takeoff + hover handover) never arm it. Applies after every vertical override, so a
-    # camera boresight pointed above the target cannot suppress takeoff.
+    # Ground-launch boost: a mission triggered while landed (the bridge's landed detector says
+    # ON_GROUND at the trigger) gets a thrust floor until the craft flies or max_duration
+    # elapses. Airborne triggers (e.g. RC takeoff + hover handover) never arm it. It applies
+    # after every vertical override, so a camera boresight pointed above the target cannot
+    # suppress takeoff.
     launch:
       enable: true
-      accel: 8.0             # m/s^2, enforced minimum vertical accel while boosting
-      exit_speed: 3.0        # m/s, climb rate that ends the boost (the initial velocity)
-      max_duration: 3.0      # s, safety timeout
-      max_tilt_deg: 35.0     # deg, horizontal-accel cap during the boost
+      # attitude_hold (a latched rail): the craft leaves the rail in the attitude it was
+      # mounted in, and the launch vibration must not reach the tracker as attitude motion.
+      # While the boost lasts the whole body attitude is held where it was at the mission
+      # start (independent of camera angle) and the thrust is thrust_g; guidance (tilt and
+      # thrust) takes over
+      # when the boost ends. Independent of the launch inclination.
+      # false = the former behaviour, for a tray the craft merely lies on (the AirSim launcher,
+      # which has no latch: the craft would slide back down it): pitch toward the target in the
+      # boresight plane, the thrust direction within max_tilt_deg of vertical, accel as the
+      # vertical floor. The AirSim acceptance profile sets it false.
+      attitude_hold: true
+      thrust_g: 4.0          # thrust-to-weight along the body axis while boosting (attitude_hold): set with margin above what the latch needs (e.g. >=1.15x the latch threshold so thrust-model error cannot keep it latched to max_duration); guidance thrust resumes when boost ends
+      exit_speed: 5.0        # m/s, speed that ends the boost: along the launch axis or of climb rate (attitude_hold), else climb rate alone. With attitude_hold, set to AT LEAST the rail exit speed sqrt(2*g*(thrust_g - cos(tilt))*L) (at 44 deg and 2.5 g, 3 m/s is already reached in 0.26 m of rail) and/or set min_duration so pitch-over does not start on the rail
+      min_duration: 0.0      # s, minimum boost duration before exit_speed can end it (attitude_hold only; 0 = off, must be < max_duration): set above latch-release + rail-transit time if exit_speed is lower than rail exit speed
+      max_duration: 2.0      # s, safety timeout (if reached under attitude_hold while still below exit_speed, node warns once and hands over to guidance)
+      accel: 8.0             # m/s^2, minimum vertical accel while boosting (only without attitude_hold)
+      max_tilt_deg: 35.0     # deg, thrust direction's tilt from vertical while boosting (only without attitude_hold)
 
     # Physics & airframe parameters
     physics:

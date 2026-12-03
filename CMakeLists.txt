@@ -83,6 +83,10 @@ if(BUILD_TESTING)
     target_link_libraries(controller_thrust_test m)
     add_test(NAME controller_thrust_test COMMAND controller_thrust_test)
 
+    add_executable(controller_launch_hold_test test/controller_launch_hold_test.cpp)
+    target_link_libraries(controller_launch_hold_test m)
+    add_test(NAME controller_launch_hold_test COMMAND controller_launch_hold_test)
+
     add_executable(controller_gimbal_window_test test/controller_gimbal_window_test.cpp)
     target_link_libraries(controller_gimbal_window_test m)
     add_test(NAME controller_gimbal_window_test COMMAND controller_gimbal_window_test)
@@ -112,6 +116,14 @@ if(BUILD_TESTING)
     add_executable(leso_guidance_test test/leso_guidance_test.cpp)
     target_link_libraries(leso_guidance_test m)
     add_test(NAME leso_guidance_test COMMAND leso_guidance_test)
+
+    add_executable(leso_eta_slope_test test/leso_eta_slope_test.cpp)
+    target_link_libraries(leso_eta_slope_test m)
+    add_test(NAME leso_eta_slope_test COMMAND leso_eta_slope_test)
+
+    add_executable(leso_eta_gate_test test/leso_eta_gate_test.cpp)
+    target_link_libraries(leso_eta_gate_test m)
+    add_test(NAME leso_eta_gate_test COMMAND leso_eta_gate_test)
 endif()
 
 ament_package()

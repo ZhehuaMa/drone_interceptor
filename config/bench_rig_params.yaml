@@ -84,6 +84,9 @@ interceptor_node_relative_imm_ukf:
       bbox_pos_std_dev: 12.0
       bbox_size_std_dev: 3.0
 
+    launch:
+      enable: false
+
     # Delay / History
     control:
       rate: 100.0          # Control loop rate in Hz

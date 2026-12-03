@@ -15,6 +15,8 @@
 
 // Throttled-log interval (ms) for the per-topic INFO_THROTTLE diagnostics.
 constexpr int THROTTLE_INTERVAL_MS = 100;
+// Values in the LESO debug array: the layout is the comment where the array is filled.
+constexpr size_t kLesoDebugValues = 86;
 
 InterceptorNodeRelativeIMMUKF::InterceptorNodeRelativeIMMUKF() : Node("interceptor_node_relative_imm_ukf") {
     declare_parameters();
@@ -142,13 +144,20 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.terminal_tilt_range", 15.0);
     this->declare_parameter<double>("controller.a_z_slew", 20.0);   // Fix C/E: |da_z/dt| limit (m/s^3)
     this->declare_parameter<bool>("controller.enable_fov_clamp", true);
-    // Ground-launch boost (see AdvancedHybridController): a mission triggered at low altitude
-    // gets a decisive vertical acceleration + tilt cap until the climb rate builds up.
+    // Ground-launch boost (see AdvancedHybridController): a mission triggered on the ground
+    // gets a thrust floor until the craft flies or the safety timeout expires. With
+    // launch.attitude_hold the attitude is held where it was at the launch (a latched rail)
+    // and the thrust is launch.thrust_g of thrust-to-weight along the body axis; without it
+    // (a tray the craft merely lies on) the craft pitches toward the target within
+    // launch.max_tilt_deg of vertical under launch.accel of vertical acceleration.
     this->declare_parameter<bool>("launch.enable", true);
-    this->declare_parameter<double>("launch.accel", 8.0);
+    this->declare_parameter<bool>("launch.attitude_hold", true);
+    this->declare_parameter<double>("launch.thrust_g", 2.5);
     this->declare_parameter<double>("launch.exit_speed", 3.0);
+    this->declare_parameter<double>("launch.min_duration", 0.0);
     this->declare_parameter<double>("launch.max_duration", 3.0);
-    this->declare_parameter<double>("launch.max_tilt_deg", 25.0);
+    this->declare_parameter<double>("launch.accel", 8.0);
+    this->declare_parameter<double>("launch.max_tilt_deg", 35.0);   // the yaml's value (was 25.0 here until 2026-12-02)
     // Guidance tuning (set_guidance_tuning) — operator-facing knobs promoted from hardcoded.
     this->declare_parameter<double>("controller.K_fwd", 2.0);       // axial accel gain
     this->declare_parameter<double>("controller.K_az", 2.0);        // vertical-speed tracking gain
@@ -276,6 +285,22 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<bool>("leso.use_estimator_los", false);
     // Full-rate LESO diagnostics topic ("" disables).
     this->declare_parameter<std::string>("leso.debug_topic", "");
+    // Optical expansion eta: "slope" = causal local slope of ln(box size) (EtaSlopeEstimator in
+    // leso_guidance.h), "kalman" = the size Kalman filter (EtaFilter) used until 2026-11-30.
+    this->declare_parameter<std::string>("leso.eta_estimator", "slope");
+    // The observer's input scale b0 ~ 1/R: "size_eta" = box width over estimation.w_guess,
+    // the newest width carried over the box latency with the measured expansion; "size_median" =
+    // the median-of-5 width (as before 2026-11-30, lags 12-49% inside 25 m); "eta" = eta over
+    // the ownship closing speed, no width prior (16-35% low when the target moves radially).
+    this->declare_parameter<std::string>("leso.b0_source", "size_eta");
+    this->declare_parameter<double>("leso.eta_window_min", 0.3);     // s, shortest fit window
+    this->declare_parameter<double>("leso.eta_window_max", 1.5);     // s, longest fit window
+    this->declare_parameter<double>("leso.eta_window_gain", 0.4);    // s, window = clamp(gain / eta, min, max)
+    this->declare_parameter<double>("leso.eta_reject_sigma", 3.0);   // robust sigmas; 0 = no rejection
+    this->declare_parameter<double>("leso.eta_carry_max", 0.5);      // s, longest carry of the fit to now
+    // s, time constant of the tracker's box-size filter (nanotrack: size <- size (1 - lr) +
+    // regressed lr, lr <= 0.348 per frame), undone by the slope estimator; 0 = not undone
+    this->declare_parameter<double>("leso.eta_size_tau", 0.10);
     // Scale-free terminal (SFT): tau-law axial + bearing-only vertical inside
     // eta >= sft_eta_on — no r_est/W anywhere in the endgame (see leso_guidance.h)
     this->declare_parameter<bool>("leso.sft_enable", false);
@@ -453,13 +478,23 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         this->get_parameter("controller.dither_min_range").as_double(),
         this->get_parameter("controller.dither_max_bbox").as_double());
     launch_enable_ = this->get_parameter("launch.enable").as_bool();
-    launch_accel_ = this->get_parameter("launch.accel").as_double();
+    launch_attitude_hold_ = this->get_parameter("launch.attitude_hold").as_bool();
+    launch_thrust_g_ = this->get_parameter("launch.thrust_g").as_double();
     launch_exit_speed_ = this->get_parameter("launch.exit_speed").as_double();
+    launch_min_duration_ = this->get_parameter("launch.min_duration").as_double();
     launch_max_duration_ = this->get_parameter("launch.max_duration").as_double();
+    launch_accel_ = this->get_parameter("launch.accel").as_double();
     launch_max_tilt_deg_ = this->get_parameter("launch.max_tilt_deg").as_double();
-    if (launch_enable_)
+    if (launch_enable_) {
+        if (!std::isfinite(launch_thrust_g_) || launch_thrust_g_ <= 0.0)
+            throw std::invalid_argument("launch.thrust_g must be finite and > 0");
+        if (!std::isfinite(launch_min_duration_) || launch_min_duration_ < 0.0 ||
+            launch_min_duration_ >= launch_max_duration_)
+            throw std::invalid_argument("launch.min_duration must be finite, >= 0 and < launch.max_duration");
         controller_->set_launch_boost(launch_accel_, launch_exit_speed_,
-                                      launch_max_duration_, launch_max_tilt_deg_);
+                                      launch_max_duration_, launch_max_tilt_deg_,
+                                      launch_attitude_hold_, launch_thrust_g_, launch_min_duration_);
+    }
     controller_->set_range_smooth_tc(this->get_parameter("controller.range_smooth_tc").as_double());
     controller_->set_apn_gain(
         this->get_parameter("controller.K_apn").as_double(),
@@ -576,6 +611,40 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         p.sft_a_ax_max = this->get_parameter("leso.sft_a_ax_max").as_double();
         p.apn_kr = this->get_parameter("leso.apn_kr").as_double();
         p.apn_a_max = this->get_parameter("leso.apn_a_max").as_double();
+        {
+            const std::string eta_estimator = this->get_parameter("leso.eta_estimator").as_string();
+            const std::string b0_source = this->get_parameter("leso.b0_source").as_string();
+            if (eta_estimator == "slope")
+                p.eta_estimator = leso::LesoParams::EtaEstimator::Slope;
+            else if (eta_estimator == "kalman")
+                p.eta_estimator = leso::LesoParams::EtaEstimator::Kalman;
+            else
+                throw std::invalid_argument("leso.eta_estimator must be \"slope\" or \"kalman\"");
+            if (b0_source == "size_eta")
+                p.b0_source = leso::LesoParams::B0Source::SizeEta;
+            else if (b0_source == "size_median")
+                p.b0_source = leso::LesoParams::B0Source::SizeMedian;
+            else if (b0_source == "eta")
+                p.b0_source = leso::LesoParams::B0Source::Eta;
+            else
+                throw std::invalid_argument("leso.b0_source must be \"size_eta\", \"size_median\" or \"eta\"");
+            p.eta_window_min = this->get_parameter("leso.eta_window_min").as_double();
+            p.eta_window_max = this->get_parameter("leso.eta_window_max").as_double();
+            p.eta_window_gain = this->get_parameter("leso.eta_window_gain").as_double();
+            p.eta_reject_sigma = this->get_parameter("leso.eta_reject_sigma").as_double();
+            p.eta_carry_max = this->get_parameter("leso.eta_carry_max").as_double();
+            p.eta_size_tau = this->get_parameter("leso.eta_size_tau").as_double();
+            if (!(std::isfinite(p.eta_window_min) && std::isfinite(p.eta_window_max) &&
+                  std::isfinite(p.eta_window_gain) && std::isfinite(p.eta_reject_sigma) &&
+                  std::isfinite(p.eta_carry_max) && std::isfinite(p.eta_size_tau) &&
+                  p.eta_window_min > 0.0 && p.eta_window_min <= p.eta_window_max &&
+                  p.eta_window_gain > 0.0 && p.eta_reject_sigma >= 0.0 && p.eta_carry_max > 0.0 &&
+                  p.eta_size_tau >= 0.0))
+                throw std::invalid_argument(
+                    "leso.eta_window_* / eta_reject_sigma / eta_carry_max / eta_size_tau: window_min > 0, "
+                    "window_min <= window_max, window_gain > 0, reject_sigma >= 0, carry_max > 0, size_tau >= 0, "
+                    "all finite");
+        }
         leso_params_ = p;
         leso_.setParams(p);
         // Effective configuration, logged once: three separate times a batch was flown
@@ -585,7 +654,8 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         RCLCPP_INFO(this->get_logger(),
             "[LESO-CFG] wo=%.2f N=%.2f N_low=%.2f ldot=[%.2f,%.2f] tau=%.3f dead=%.4f alat=%.1f "
             "apn=%.2f qrn=%.2f estLos=%d vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
-            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f",
+            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f "
+            "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f",
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
             p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
@@ -593,7 +663,12 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
             (int)this->get_parameter("estimation.gyro_attitude_during_mission").as_bool(),
             this->get_parameter("estimation.w_guess").as_double(),
             (int)this->get_parameter("estimation.freeze_width").as_bool(), leso_yaw_ff_gain_,
-            leso_el_term_max_);
+            leso_el_term_max_,
+            p.eta_estimator == leso::LesoParams::EtaEstimator::Slope ? "slope" : "kalman",
+            p.b0_source == leso::LesoParams::B0Source::SizeEta ? "size_eta"
+                : p.b0_source == leso::LesoParams::B0Source::SizeMedian ? "size_median" : "eta",
+            p.eta_window_min, p.eta_window_max, p.eta_window_gain, p.eta_reject_sigma, p.eta_carry_max,
+            p.eta_size_tau);
     }
     radar_topic_target_ = this->get_parameter("radar.topic_target").as_string();
     radar_topic_own_ = this->get_parameter("radar.topic_interceptor").as_string();
@@ -1172,8 +1247,15 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
     if (!mission_state_.is_active()) {
         return;
     }
-
     std::lock_guard<std::mutex> lock(estimator_mtx_);
+    // The tracker re-initialised its box on this frame - it says so in the message's id, as it
+    // does for apm_bridge: the box jump is not target motion. The expansion estimator skips the
+    // settling time that follows far out (EtaSlopeEstimator::update); the flag waits for the next
+    // frame the stack is fed, in case an IMU/gimbal miss prevents this one from getting there.
+    const bool had_reinit_pending = leso_reinit_pending_;
+    if (leso_backend_ && !msg->header.frame_id.empty() && msg->id == "reanchored") {
+        leso_reinit_pending_ = true;
+    }
 
     if (last_imu_time_ < 0.0 || !yaw_align_init_) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
@@ -1187,13 +1269,15 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
     // Principal-point-relative pixel coordinates (the estimator's measurement frame).
     const double u = msg->bbox.center.position.x - cam_cx_;
     const double v = msg->bbox.center.position.y - cam_cy_;
-    // Use the bbox WIDTH only. The pinhole size model s = focal*W/depth treats s as the
-    // projection of a FIXED physical width W; the target's image height varies with viewing
-    // angle and attitude (a banked/tilted drone), so max(size_x,size_y) can latch onto the
-    // unstable height and inflate/corrupt the scale. size_x is the stable width dimension and
-    // is what every consumer of s (the UKF size channel, the radar width anchor, the terminal
-    // brake, the size gate) actually models. (The Python sim publishes size_x == size_y, so
-    // this is a no-op there; it matters for AirSim's real tracker bbox.)
+    // The bbox WIDTH is the size s of everything that models a FIXED physical width W through
+    // the pinhole model s = focal*W/depth: the UKF size channel, the radar width anchor, the
+    // terminal brake, the size gate, and the range scale the LESO backend takes from the width.
+    // The target's image height varies with viewing angle and attitude (a banked/tilted drone),
+    // so max(size_x,size_y) can latch onto the unstable height and inflate/corrupt the scale.
+    // The one consumer of the height is the LESO expansion estimator, which fits the geometric
+    // mean ln(sqrt(width * height)): it has less scatter than the width alone (1.7 % against
+    // 2.2 % on the recordings), and a growth rate does not depend on which width a size models.
+    // (The Python sim publishes size_x == size_y.)
     const double s = msg->bbox.size_x;
 
     Eigen::Matrix3d R_b2n;
@@ -1274,6 +1358,11 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
         // process_camera so a rescale lands before this frame's update.
         update_width_reanchor(bbox_ok, s, t_now);
     }
+    if (!bbox_ok && !had_reinit_pending) {
+        // Pre-lock radar rejection (or an empty box) on this message must not leave its mark
+        // pending for a later valid frame; any earlier unconsumed mark is still preserved.
+        leso_reinit_pending_ = false;
+    }
 
     const bool was_initialized = estimator_->initialized;
     const auto result = estimator_->process_camera(bbox_ok, u, v, s, t_now, R_b2n, dv_own);
@@ -1331,7 +1420,8 @@ void InterceptorNodeRelativeIMMUKF::bbox_callback(const vision_msgs::msg::Detect
             }
             std::lock_guard<std::mutex> ll(leso_mtx_);
             const double t_state = (last_leso_step_t_ > 0.0) ? last_leso_step_t_ : t_now;
-            leso_.visionUpdate(lam_az_feed, lam_el_feed, s, cam_fx_, t_now, t_state);
+            leso_.visionUpdate(lam_az_feed, lam_el_feed, s, cam_fx_, t_now, t_state, msg->bbox.size_y, leso_reinit_pending_);
+            leso_reinit_pending_ = false;
             // los_az_world / los_el still hold the RAW pixel+pose LOS here (the
             // estimator-LOS switch only rebinds the local lam_*_feed copies)
             leso_raw_az_ = los_az_world;
@@ -1831,7 +1921,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
                                                    cache.bbox_size, v_z, cache.target_speed,
                                                    cache.los_rate, cache.a_own, boresight_el_meas,
                                                    (radar_enable_ && radar_has_rel_ && !vision_delivering(now.seconds())),
-                                                   dither_radar_close, leso_in);
+                                                   dither_radar_close, leso_in, own_vel_now);
     {   // TEMP bench-debug (remove): dump guidance drivers during the rig sweep
         static double last_dbg = -1.0;
         if (t_rel - last_dbg > 0.5 || last_dbg < 0.0) {
@@ -1849,6 +1939,16 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS*4,
             "Skipping non-finite control command");
         return;
+    }
+    // The held launch boost ran out of time with the craft not up to speed (once per launch):
+    // the thrust floor is probably not above what the launcher's latch needs.
+    if (controller_ && controller_->launch_stalled() && !launch_stall_warned_) {
+        launch_stall_warned_ = true;
+        RCLCPP_WARN(this->get_logger(),
+            "Launch boost timed out after %.1f s with the craft at %.2f m/s along the launch axis "
+            "(exit speed %.1f m/s): launch.thrust_g %.2f may be below what the latch needs; "
+            "guidance takes over without the attitude hold",
+            launch_max_duration_, controller_->launch_axis_speed(), launch_exit_speed_, launch_thrust_g_);
     }
 
     auto cmd = std::make_unique<quadrotor_msgs::msg::ControlCommand>();
@@ -1909,9 +2009,18 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         //  65 cmd thrust  66..68 cmd body rates (post EMA, as published)
         //  69 a_fwd (axial command after caps/jerk)  70 v_des_eff  71 tilt_fwd_raw (before FOV/window clamps)
         //  72 tilt_fwd (final attitude reference)  73 for_excess (target below the gimbal-window keep zone)
-        //  -> 74 values
+        //  74 eta_meas (slope fit at the newest frame)  75 eta_legacy (the size Kalman filter, still running)
+        //  76 b0_eta (eta / ownship closing speed)  77 b0_median (median-of-5 width / w_guess)
+        //  78 eta_window (s; 0 = no fit yet)  79 eta_fit_sigma (rms residual, ln size)  80 eta_fit_n
+        //  81 eta_fit_age (now - newest frame's stamp)  82 eta_slope_raw (1/s; the slope of ln size
+        //  as the tracker's filtered size has it, before its size filter is undone)
+        //  83 eta_gate_frames  84 eta_gate_reanchors (frames the gate kept out of the fits, box level
+        //  steps it removed; both since the last reset)  85 eta_tracker_reinits (boxes the tracker
+        //  marked as re-initialised whose settling time was skipped, since the last reset)
+        //  -> kLesoDebugValues (86) values (74 until 2026-11-30, 85 until 2026-12-02); the count is
+        //  checked where it is published
         auto d = std::make_unique<std_msgs::msg::Float64MultiArray>();
-        d->data.reserve(74);
+        d->data.reserve(kLesoDebugValues);
         const auto put = [&d](double v) { d->data.push_back(v); };
         put(t_now);
         if (leso_dbg_.valid) {
@@ -1952,6 +2061,27 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
         {
             const auto &dbg = controller_->last_debug_;
             put(dbg.a_fwd); put(dbg.v_des_eff); put(dbg.tilt_fwd_raw); put(dbg.tilt_fwd); put(dbg.for_excess);
+        }
+        {
+            std::lock_guard<std::mutex> ll(leso_mtx_);
+            // the counts are counts; the values are NaN until the observer has an output, like 1..26
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            put(leso_dbg_.valid ? leso_dbg_.eta_meas : nan); put(leso_dbg_.valid ? leso_dbg_.eta_legacy : nan);
+            put(leso_dbg_.valid ? leso_dbg_.b0_eta : nan); put(leso_dbg_.valid ? leso_dbg_.b0_median : nan);
+            put(leso_dbg_.valid ? leso_dbg_.eta_window : nan); put(leso_dbg_.valid ? leso_dbg_.eta_fit_sigma : nan);
+            put(static_cast<double>(leso_dbg_.eta_fit_n));
+            put(leso_dbg_.valid ? leso_dbg_.eta_fit_age : nan);
+            put(leso_dbg_.valid ? leso_dbg_.eta_slope_raw : nan);
+            put(static_cast<double>(leso_dbg_.eta_gate_frames));
+            put(static_cast<double>(leso_dbg_.eta_gate_reanchors));
+            put(static_cast<double>(leso_dbg_.eta_tracker_reinits));
+        }
+        // The recorder names the values by position (d0, d1, ...): a block added or doubled here
+        // without kLesoDebugValues following shifts every later one (it happened on 2026-12-01).
+        if (d->data.size() != kLesoDebugValues) {
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "LESO debug array has %zu values, the documented layout has %zu: later indices are shifted",
+                d->data.size(), kLesoDebugValues);
         }
         leso_debug_pub_->publish(std::move(d));
     }
@@ -1997,7 +2127,11 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
             std::lock_guard<std::mutex> ll(leso_mtx_);
             leso_.reset(this->get_clock()->now().seconds());
             last_leso_step_t_ = -1.0;
+            leso_dbg_ = leso::LesoOutput();
+            leso_raw_valid_ = false;
+            leso_raw_t_ = -1.0;
         }
+        leso_reinit_pending_ = false;
         leso_yaw_ff_ema_ = 0.0;
         vision_locked_ = !radar_enable_;
         vision_frames_ = 0;
@@ -2073,10 +2207,18 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
             if (landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND &&
                 landed_t > 0.0 && now_s - landed_t < 1.0) {
                 controller_->begin_ground_launch();
-                RCLCPP_INFO(this->get_logger(),
-                    "Ground launch detected (landed state ON_GROUND): launch boost armed "
-                    "(a_z >= %.1f m/s^2 until v_z >= %.1f m/s or %.1f s)",
-                    launch_accel_, launch_exit_speed_, launch_max_duration_);
+                launch_stall_warned_ = false;
+                if (launch_attitude_hold_)
+                    RCLCPP_INFO(this->get_logger(),
+                        "Ground launch detected (landed state ON_GROUND): launch boost armed, attitude held "
+                        "(thrust %.2f g along the body axis, until the climb rate or the speed along the launch "
+                        "axis reaches %.1f m/s (not before %.2f s), or %.1f s)",
+                        launch_thrust_g_, launch_exit_speed_, launch_min_duration_, launch_max_duration_);
+                else
+                    RCLCPP_INFO(this->get_logger(),
+                        "Ground launch detected (landed state ON_GROUND): launch boost armed "
+                        "(a_z >= %.1f m/s^2 until v_z >= %.1f m/s or %.1f s)",
+                        launch_accel_, launch_exit_speed_, launch_max_duration_);
             }
         }
         transition_to_state(MissionState::INITIALIZING, "Mission launch command");
@@ -2242,6 +2384,10 @@ void InterceptorNodeRelativeIMMUKF::stop() {
     if (control_timer_) {
         control_timer_->cancel();
         control_timer_ = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(estimator_mtx_);
+        leso_reinit_pending_ = false;
     }
     reset_control_cache();
     publish_mission_state(false);

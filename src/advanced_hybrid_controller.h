@@ -207,18 +207,51 @@ public:
     // a_lat_bank_end_. Wings-level pursuit keeps full authority; the loop cannot close.
     double a_lat_bank_start_ = 20.0 * M_PI / 180.0;   // |bank| below: full lateral authority, in sin(bank) units
     double a_lat_bank_end_ = 45.0 * M_PI / 180.0;     // ... above: a_lat -> 0
-    // Ground-launch boost: a mission triggered on the ground (node checks altitude at launch)
-    // gets a guaranteed vertical acceleration and a tilt cap until the climb rate reaches
-    // launch_exit_speed_ (a reasonable initial velocity) or the safety timeout expires.
-    // Without it a co-altitude target commands only hover thrust (g) — marginal vs any
-    // thrust-curve pessimism — and a camera pointing above the target can suppress the climb.
+    // Ground-launch boost: a mission triggered on the ground (the node checks the landed
+    // state at the trigger) gets a thrust floor until the craft flies - launch_exit_speed_
+    // along the launch axis, which is the climb rate for a vertical launch - or the safety
+    // timeout expires. Without it a co-altitude target commands only hover thrust (g) —
+    // marginal vs any thrust-curve pessimism — and a camera pointing above the target can
+    // suppress the climb. Two behaviours while the boost lasts:
+    //   launch_attitude_hold_ (a latched rail, 2026-12-02): the craft leaves the rail in the
+    //     attitude it was mounted in, and the launch vibration must not reach the tracker as
+    //     attitude motion. The whole attitude is held where it was at the first tick (the rate
+    //     command is K_att x the rotation from the measured attitude back to the launch attitude,
+    //     so it does not depend on where the camera points): none of the guidance's tilt, lateral
+    //     law or yaw lock is followed, and the thrust is launch_thrust_g_ of thrust-to-weight
+    //     along the body axis, the same at any launch inclination - set with margin above
+    //     what the latch needs (2.5 g default).
+    //     The guidance's own thrust and tilt resume when the boost ends: at exit_speed along the
+    //     launch axis or of climb rate, not before launch_min_duration_ (the rail transit), or
+    //     at the timeout.
+    //   otherwise (a tray the craft merely lies on, the AirSim launcher): the thrust direction
+    //     is the guidance's forward demand, kept within launch_max_tilt_rad_ of VERTICAL (a
+    //     tilt from vertical, not from the launch attitude: on a 44 deg tray the first command
+    //     is a pitch-back toward vertical), the floor launch_accel_ of vertical acceleration.
+    //     Roll neutralization: the single-axis gimbal cannot cancel roll-coupled azimuth error
+    //     (err ~ j*sin(roll), see camera-pose history); during a launch pitch-over the lateral
+    //     PN demand swung the body +-60 deg of bank and walked the target out of the FOV
+    //     (12-06-28 sim run), so the tilt is kept in the boresight plane. The AirSim tray has
+    //     no latch: with the thrust along the tray normal the craft slides back down it until
+    //     it lifts off, and the early pitch-back is what keeps that slide short
+    //     (doc/leso_dev_plan.md "P7 续 5").
     bool   launch_pending_ = false;   // set by begin_ground_launch, latched to t on first tick
     bool   launch_active_ = false;
     double launch_start_t_ = 0.0;
-    double launch_accel_ = 8.0;          // m/s^2, enforced minimum vertical accel while active
-    double launch_exit_speed_ = 3.0;     // m/s, climb rate that ends the boost (initial velocity)
+    double launch_accel_ = 8.0;          // m/s^2, minimum vertical accel while active (no attitude hold)
+    double launch_exit_speed_ = 3.0;     // m/s, speed that ends the boost (see above)
     double launch_max_duration_ = 3.0;   // s, safety timeout
-    double launch_max_tilt_rad_ = 25.0 * M_PI / 180.0;  // horizontal-accel cap during boost     // ... end (a_lat -> 0)
+    double launch_max_tilt_rad_ = 25.0 * M_PI / 180.0;  // thrust direction's tilt from vertical while boosting (no attitude hold)
+    bool   launch_attitude_hold_ = false;   // false here only so that the four-argument
+                                             // set_launch_boost stays on the former path; the node
+                                             // passes launch.attitude_hold (declared true: a latched rail)
+    double launch_thrust_g_ = 2.5;       // thrust-to-weight along the body axis while boosting (attitude hold)
+    double launch_min_duration_ = 0.0;   // s, with the attitude held: the speed exits count from this long after the first tick
+    bool   launch_att_captured_ = false; // the launch attitude is in hand
+    Eigen::Matrix3d launch_R_ = Eigen::Matrix3d::Identity();   // attitude (body->world) at the launch
+    Eigen::Vector3d launch_z_ = Eigen::Vector3d::UnitZ();   // thrust axis at the launch (world)
+    double launch_axis_speed_ = 0.0;     // m/s, ownship speed along the launch axis at the last boost tick
+    bool   launch_stalled_ = false;      // the held boost ran out of time with the craft not up to speed
     // Max body NOSE-UP pitch the semi-strapdown gimbal can compensate (its up-travel minus the
     // down-gaze bias): braking harder nose-up than this saturates the servo and drops the
     // boresight below the target. 0 = unlimited.
@@ -348,19 +381,35 @@ public:
         last_bbox_t_ = -1.0;
         launch_pending_ = false;
         launch_active_ = false;
+        launch_att_captured_ = false;
+        launch_R_ = Eigen::Matrix3d::Identity();
+        launch_z_ = Eigen::Vector3d::UnitZ();
+        launch_axis_speed_ = 0.0;
+        launch_stalled_ = false;
     }
     void set_a_z_slew(double v) { a_z_slew_ = (v > 0.0) ? v : 1e9; }  // <=0 disables the slew limit
-    void set_launch_boost(double accel, double exit_speed, double max_duration, double max_tilt_deg) {
+    void set_launch_boost(double accel, double exit_speed, double max_duration, double max_tilt_deg,
+                          bool attitude_hold = false, double thrust_g = 2.5, double min_duration = 0.0) {
         if (!std::isfinite(accel) || accel <= 0.0 || !std::isfinite(exit_speed) || exit_speed <= 0.0 ||
             !std::isfinite(max_duration) || max_duration <= 0.0 ||
-            !std::isfinite(max_tilt_deg) || max_tilt_deg <= 0.0 || max_tilt_deg >= 90.0)
+            !std::isfinite(max_tilt_deg) || max_tilt_deg <= 0.0 || max_tilt_deg >= 90.0 ||
+            !std::isfinite(thrust_g) || thrust_g <= 0.0 ||
+            !std::isfinite(min_duration) || min_duration < 0.0 || min_duration >= max_duration)
             throw std::invalid_argument("invalid ground-launch boost parameters");
         launch_accel_ = accel;
         launch_exit_speed_ = exit_speed;
         launch_max_duration_ = max_duration;
         launch_max_tilt_rad_ = max_tilt_deg * M_PI / 180.0;
+        launch_attitude_hold_ = attitude_hold;
+        launch_thrust_g_ = thrust_g;
+        launch_min_duration_ = min_duration;
     }
-    void begin_ground_launch() { launch_pending_ = true; launch_active_ = false; }
+    bool launch_boost_active() const { return launch_active_; }
+    // the held boost ran out of time (max_duration) with the craft not up to the exit speed:
+    // most likely the thrust floor is not above what the latch needs; stays until the next launch
+    bool launch_stalled() const { return launch_stalled_; }
+    double launch_axis_speed() const { return launch_axis_speed_; }
+    void begin_ground_launch() { launch_pending_ = true; launch_active_ = false; launch_att_captured_ = false; launch_stalled_ = false; }
     void cancel_launch() { launch_pending_ = false; launch_active_ = false; }
     void set_lateral_decay_floor(double v) { lateral_decay_floor_ = clamp(v, 0.0, 1.0); }
     void set_lat_decay_start(double v) { lat_decay_start_ = std::max(v, terminal_brake_range_ + 1.0); }
@@ -479,6 +528,10 @@ public:
     //   los_rate     : EMA-smoothed measured bearing rate (lambda_dot)
     //   a_own_world  : ownship world accel over the last camera window (IMU preintegration)
     //   t            : mission-relative time (s)
+    //   v_own_world  : ownship velocity in the world frame (IMU strapdown, zero at the mission
+    //                  start): the ground-launch boost with the attitude held also ends at
+    //                  exit_speed along the launch axis (left at zero, the climb rate v_z alone
+    //                  ends it); without the held attitude it is not read
     std::vector<double> compute_control(const Eigen::Matrix3d& R_b2n, double az_bore, double los_az_err,
                                         const Eigen::Vector3d& r_est, const Eigen::Vector3d& v_est,
                                         double los_el, double t,
@@ -489,7 +542,8 @@ public:
                                         double boresight_el_meas = std::numeric_limits<double>::quiet_NaN(),
                                         bool radar_owns_guidance = false,
                                         bool radar_close_range = false,
-                                        const LesoInput& leso = LesoInput()) {
+                                        const LesoInput& leso = LesoInput(),
+                                        const Eigen::Vector3d& v_own_world = Eigen::Vector3d::Zero()) {
         (void)v_est;
         (void)target_speed;
         if (launch_pending_) {   // latch the mission-relative time base on the first control tick
@@ -997,13 +1051,52 @@ public:
 
         // ---- Ground-launch boost ---------------------------------------------------------
         // Runs AFTER the FOV override so it cannot be suppressed: a ground launch must climb
-        // with a decisive acceleration and build a reasonable initial climb speed even when the
+        // with a decisive acceleration and build a reasonable initial speed even when the
         // camera boresight points above the target (AIM pitch) or the target is co-altitude.
-        // Tilt stays capped so the boost is near-vertical; the guidance vertical demand may
-        // exceed launch_accel_ (max, not replace). Exits on climb rate or the safety timeout.
+        // The guidance's vertical demand may exceed the floor (max, not replace). Exits when
+        // the craft flies (the climb rate, or - held attitude - the speed along the launch
+        // axis, reaches launch_exit_speed_) or at the safety timeout. With the attitude held the
+        // thrust is the boost's alone (below); otherwise the guidance's vertical demand may
+        // exceed the floor (max, not replace).
+        bool launch_hold = false;
         if (launch_active_) {
-            if (v_z >= launch_exit_speed_ || t - launch_start_t_ > launch_max_duration_) {
+            if (!launch_att_captured_ && launch_attitude_hold_ && R_b2n.allFinite()) {   // the launch attitude: where the craft was mounted
+                launch_R_ = R_b2n;
+                launch_z_ = R_b2n.col(2);
+                launch_att_captured_ = true;
+            }
+            launch_axis_speed_ = v_own_world.allFinite() ? v_own_world.dot(launch_z_) : 0.0;
+            const double held_for = t - launch_start_t_;
+            // With the attitude held the craft is expected to sit on its latch and rail for a
+            // while after the first tick: the speed exits count only once launch_min_duration_ has
+            // passed, so that the guidance's pitch-over does not start against the rail.
+            const bool speed_counts = !launch_attitude_hold_ || held_for >= launch_min_duration_;
+            const bool timed_out = held_for > launch_max_duration_;
+            if ((speed_counts && (v_z >= launch_exit_speed_ ||
+                                  (launch_attitude_hold_ && launch_axis_speed_ >= launch_exit_speed_))) || timed_out) {
                 launch_active_ = false;
+                launch_stalled_ = timed_out && launch_attitude_hold_ &&
+                                  !(v_z >= launch_exit_speed_ || launch_axis_speed_ >= launch_exit_speed_);
+            } else if (launch_attitude_hold_) {
+                // The boost's thrust, thrust_g along the body axis, the same at any launch
+                // inclination. The throttle below divides a_z + g by the body up axis' world-z
+                // component (floored as there), so a_z + g = thrust_g * g * that cosine is
+                // exactly a thrust of thrust_g * g. The guidance's vertical demand is NOT
+                // followed meanwhile, not even as a maximum: along a tilted launch axis it is far
+                // more than a floor (AirSim 2026-12-02: 25 m/s^2 of vertical demand at the 44 deg
+                // tray is 4.9 g along the axis for over a second - 21 m/s and a 13 m/s climb at
+                // the pass, 0.65-0.71 m beside the balloon in 3 of 4 flights, against 0.04-0.17 m
+                // for the former boost) and it is free to resume once the craft has left the rail.
+                // Keep the finite floor first in std::max so non-finite R_b2n(2,2) cannot leak through.
+                // Note: last_a_z_ continues tracking the guidance demand upstream so a_z_slew_ is
+                // intentionally not applied at boost exit (airborne climb/descent resumes immediately).
+                const double cos_floor = std::max(std::cos(max_tilt_rad + 0.2), 0.25);
+                const double cos_now = std::isfinite(R_b2n(2, 2)) ? std::max(cos_floor, R_b2n(2, 2)) : cos_floor;
+                a_z = launch_thrust_g_ * g * cos_now - g;
+                // The thrust axis as at the launch (the heading too, in the rate law below):
+                // none of the guidance's tilt is followed until the boost ends
+                d = launch_z_;
+                launch_hold = true;
             } else {
                 a_z = std::max(a_z, launch_accel_);
                 // Rebuild d in ACCELERATION units from the boosted vertical demand and the
@@ -1109,15 +1202,44 @@ public:
         const Eigen::Vector3d cr = z_meas.cross(z_cmd);
         const double crn = cr.norm();
         Eigen::Vector3d omega_world = Eigen::Vector3d::Zero();
-        if (crn > 1e-9) {
-            omega_world = (K_att * std::atan2(crn, z_meas.dot(z_cmd))) * (cr / crn);
-        }
-        omega_world(2) += K_yaw * los_az_err;
-        if (leso.active) {
-            // Yaw-lock feedforward (doc 7.1's zero-lag FOV lock in world-rate
-            // form: the world-z rate that tracks the LOS azimuth plane IS x2_az
-            // — no Euler conversion needed on this interface).
-            omega_world(2) += leso.yaw_rate_ff;
+        if (launch_hold) {
+            // Ground-launch boost with the attitude held: the rate command is the rotation from
+            // the measured attitude back to the launch attitude, as a rotation vector in the
+            // world frame (the geodesic), whatever the camera boresight. (The first version held
+            // the thrust axis and the boresight azimuth instead; with the camera pointed steeply
+            // on a tilted launcher that pair is unstable: a roll about the thrust axis moves the
+            // boresight azimuth by 1 / sin(elevation) and the two channels feed each other.)
+            const Eigen::Matrix3d back = launch_R_ * R_b2n.transpose();   // world rotation: current body axes -> launch axes
+            const Eigen::Vector3d v(back(2, 1) - back(1, 2), back(0, 2) - back(2, 0), back(1, 0) - back(0, 1));   // 2 sin(angle) x axis
+            const double cos_angle = std::clamp(0.5 * (back.trace() - 1.0), -1.0, 1.0);
+            const double sin_angle = 0.5 * v.norm();
+            const double angle = std::atan2(sin_angle, cos_angle);
+            omega_world.setZero();
+            if (angle > 1e-9) {
+                if (back.trace() >= -0.99 && sin_angle > 1e-6) {
+                    omega_world = (K_att * angle / (2.0 * sin_angle)) * v;
+                } else {
+                    // near-pi / exact-pi rotation: symmetrize (back + I) so small non-orthogonality does not amplify noise
+                    const Eigen::Matrix3d sym = 0.5 * (back + back.transpose()) + Eigen::Matrix3d::Identity();
+                    int best = 0;
+                    sym.diagonal().maxCoeff(&best);
+                    const Eigen::Vector3d axis = sym.col(best);
+                    const double an = axis.norm();
+                    if (an > 1e-12)
+                        omega_world = (K_att * angle / an) * axis;
+                }
+            }
+        } else {
+            if (crn > 1e-9) {
+                omega_world = (K_att * std::atan2(crn, z_meas.dot(z_cmd))) * (cr / crn);
+            }
+            omega_world(2) += K_yaw * los_az_err;
+            if (leso.active) {
+                // Yaw-lock feedforward (doc 7.1's zero-lag FOV lock in world-rate
+                // form: the world-z rate that tracks the LOS azimuth plane IS x2_az
+                // — no Euler conversion needed on this interface).
+                omega_world(2) += leso.yaw_rate_ff;
+            }
         }
         const Eigen::Vector3d omega_body = R_b2n.transpose() * omega_world;
 
@@ -1133,7 +1255,9 @@ public:
                                                 std::max(std::cos(max_tilt_rad + 0.2), 0.25));
         const double throttle = clamp((a_z + g) / cos_tilt_actual, 2.0, 50.0);
 
-        const double yaw_lim = (max_yaw_rate_ > 0.0) ? std::min(max_body_rate_, max_yaw_rate_) : max_body_rate_;
+        // max_yaw_rate_ limits LOS-heading sweeps during guidance; during a body-attitude hold
+        // body-Z gets the same max_body_rate_ as roll and pitch.
+        const double yaw_lim = (max_yaw_rate_ > 0.0 && !launch_hold) ? std::min(max_body_rate_, max_yaw_rate_) : max_body_rate_;
         return {throttle,
                 clamp(omega_body(0), -max_body_rate_, max_body_rate_),
                 clamp(omega_body(1), -max_body_rate_, max_body_rate_),

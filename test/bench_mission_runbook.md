@@ -56,7 +56,11 @@ ros2 launch drone_interceptor launch_relative_imm_ukf.py
 ```
 
 默认 `use_simulation:=False` + 打包的 `relative_imm_ukf_params.yaml`(1536×960/FOV72°,
-use_gimbal=true,w_guess=1.0,v_des=20,地面发射 boost 8 m/s²)。
+use_gimbal=true,w_guess=1.0,v_des=20)。地面发射 boost 自 2026-12-02 起默认是**保持发射姿态**
+(`launch.attitude_hold: true`,为带锁扣的导轨):助推期间姿态保持、推力恒为 `launch.thrust_g`
+(默认 2.5 g)沿机体轴,直到爬升率或沿发射轴的速度达到 `launch.exit_speed`(台架上不会到,所以持续
+`max_duration` 3 s)。要在台架上复现 11-09/11-12 的旧需求曲线(首指令 3.55 g、朝目标倾),用
+`extra_params:="launch.attitude_hold=false"`;`bench_rig_params.yaml` 则保持了三轴台架剖面(`a_z_limit: 12.0` → 2.22 g)的旧助推行为(`attitude_hold: false`)。
 
 ## 4. 启动假 bbox 发布器(终端 C)
 
@@ -109,7 +113,9 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/raw_keepalive.py
 静态台架特性(预期,非异常):
 - 无推进 → 估计器 a_own≈0 自洽,需求**保持饱和**(AirSim 中 5g→1g 的下降靠机体加速,
   这里不会发生)——首指令≈持续值,直到 DISMISS
-- 地面发射 boost ON_GROUND 检测生效:前 3s a_z≥8 m/s² 保底
+- 地面发射 boost ON_GROUND 检测生效:前 3s(到 exit_speed 或 max_duration)旧行为是 a_z≥8 m/s² 保底
+  (`launch.attitude_hold: false`,台架 yaml 的设置);主 yaml 的默认(保持发射姿态)是推力恒
+  thrust_g(默认 2.5 g)沿机体轴、姿态不动,同样 3 s
 - 未标定时:OFFBOARD 仍会接合(0x20 以油门 0 发送),电机停留怠速带
 
 ## 8. 安全要点
