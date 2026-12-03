@@ -23,6 +23,16 @@
 //     ownship closing speed, APN bias on r_hat = Vc_own/eta). Until 2026-11-30
 //     the node could feed the IMM-UKF's width state x(9) as L_nom
 //     (leso.use_estimator_width); that switch is gone.
+//   - The optical expansion eta comes from a causal local slope of the box
+//     size (EtaSlopeEstimator, 2026-11-30), not from the size Kalman filter,
+//     which assumed 15% size noise and was clamped at 0.25. The observer's
+//     input scale b0 = 1/R still takes its scale from the box size and the
+//     width prior; the measured expansion only carries it over the box
+//     latency (b0_source). eta alone cannot replace the prior: eta gives
+//     t_go = R / Vc_true, and the true closing speed differs from the
+//     ownship one by the target's radial motion (8-33% in the acceptance
+//     orbit). leso.b0_source = "eta" selects that scale-free estimate
+//     anyway (-16..-35% low there) for targets whose width is unknown.
 //   - eta filter predicts eta += eta^2*dt (exact for constant-V closing; a CV
 //     predict under-estimates eta 30-50% mid-course and starves the N*eta
 //     lead — the single biggest endgame fix in the prototype sweeps).
@@ -35,6 +45,7 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "utils.h"
@@ -420,6 +431,714 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Optical expansion from the box size: a causal local slope.
+//
+// The box size s (px) of a target of apparent width W at range R is s = W fx / R, so
+// eta = -d ln R / dt = d ln s / dt as long as W does not change. The EtaFilter above
+// assumes 15% multiplicative size noise and a 10% variance floor and is clamped to
+// >= 0.25. The boxes the tracker publishes have about 2% fast scatter (recordings of
+// 2026-11-30), so that filter is far too slow (time constants of seconds), jumps at
+// start-up, and sits on its floor for most of the flight beyond 35 m (true eta
+// 0.11-0.23). This estimator takes the information as it is:
+//   - per frame: the least-squares parabola of ln(sqrt(width * height)) against the
+//     frame stamps over a window whose length follows eta (long when eta is small
+//     and slowly changing, short when it is large), evaluated at the newest frame;
+//     points off the fit by more than reject_sigma robust sigmas are dropped once
+//     (a box that jumps when the detector re-initialises is not expansion);
+//   - at any time: the fitted value is carried from the newest frame's stamp to now
+//     with d eta / dt = eta^2 + u eta, u = (ownship acceleration along the sight
+//     line) / ownship closing speed, which covers the box latency.
+// On the recordings (50 flights, causal, tools/airsim_diag/width_prior): without
+// the two additions below, eta / true eta = 0.90 / 0.94 / 0.89 / 0.84 / 0.81 at
+// 35-50 / 25-35 / 15-25 / 10-15 / 5-10 m with p10-p90 within +-8..20%, against
+// 1.21 / 0.78 / 0.72 / 0.70 / 0.63 within +-40..50% for the EtaFilter. Beyond 50 m
+// (eta ~0.12: the box grows 0.1 px per frame) the spread stays wide.
+// The bias left inside 25 m is not the target's appearance but the tracker: nanotrack
+// updates the box size with  size <- size (1 - lr) + regressed lr  (lr = 0.348 x
+// score x scale penalty, at most 0.348; the same line in the simulator tracker and
+// in drone_tracker's nano_tracker.cpp) and does not filter the centre that way, so
+// the published size lags its own stamp by a first-order filter of time constant
+// (1 - lr) / lr per frame period - 0.07-0.12 s at 30 Hz (lr 0.22-0.33 on the
+// recordings, 0.10 s at lr 0.25: size_tau) - and the lag costs more the faster the
+// box grows: 13-36 % of the growth rate inside 15 m, 8-28 % of the size. The fit
+// undoes it (undoSizeFilter). With that, on 102 recordings (Python reference,
+// causal, tools/airsim_diag/width_prior/eta_delag.py): eta / true eta = 1.00 / 1.01 /
+// 0.97 / 0.98 / 1.00 / 0.96 at 35-50 / 25-35 / 15-25 / 10-15 / 5-10 / 3-5 m (0.91 /
+// 0.93 / 0.88 / 0.85 / 0.81 / 0.68 without, on the first 74), and the size x range
+// is flat to 1.5 % from 35 m down to 10 m (it fell to 0.85 at 5-10 m without).
+// In flight (the node's debug array against the truth; eta / true eta, median, 50-80 m then
+// 35-50 ... 3-5 m): the 16 flights of tauC (2026-12-01, the estimator without the mark):
+// 0.89 / 0.94 / 1.01 / 0.97 / 0.99 / 1.00 / 0.96, the EtaFilter on the same flights 2.26 /
+// 1.20 / 0.76 / 0.74 / 0.71 / 0.65 / 0.57; the 12 new flights of 2026-12-02 (the estimator
+// without the mark): 0.89 / 0.98 / 1.00 / 0.99 / 0.99 / 0.97 / 0.96. This stack replayed on
+// 138 recordings (tools/airsim_diag/width_prior/stack_validate.py, with the tracker's marks):
+// 0.84 (p10-p90 0.00-1.79) at 50-80 m, 0.97 (0.83-1.26) at 35-50 m, 1.01 / 0.98 / 0.98 / 0.99
+// from 25 m down to 5 m, 0.89 at 3-5 m (the 0.00 is the 0.3 s before the first fit).
+// Beyond 45 m no estimator gets around it: the expansion read from the box is the range's
+// plus the rate of the target's apparent size, and the rate of the published box over the
+// past 0.3 s, over the truth's mean of that time, is 1.10 (p10-p90 0.63-1.54) at 45-60 m
+// against 1.08 (0.97-1.20) at 35-45 m and 1.09 (1.01-1.19) at 25-35 m. The published size's
+// own scatter is small (0.3-0.6 % frame to frame in ln(box x range); the tests assume 2 %);
+// the first fit, over 0.3 s, and the second after a tracker re-initialises are the weakest
+// stretches. Below 0.5 1/s the expansion reaches the commands through the far-range
+// authority ramp only - att = 0.15 + 0.85 eta_ema / att_eta_on (0.5) over a 0.5 s EMA, which
+// scales both lateral commands: at a true 0.2 an estimate of 0 gives 0.3 of the authority
+// the truth gives, one of 0.4 1.7 times - and through the width carried for b0.
+// A box that changes level (a tracker re-initialising to its detector's box) must not
+// pass for expansion. The tracker re-initialises its box early in every second engagement
+// (on 138 recordings, from the tracker's log: 78 times 2.6-4.5 s after the mission start,
+// i.e. within 2 s of the stack's quarantine ending, on 70 flights, at 45-58 m): the
+// published box is then -2..+24 % off its old level at once (median +12 %) and -6..+10 %
+// (median +4 %) 0.45 s later. Read as expansion that drove the estimate to ~0 for
+// ~0.15 s (up to 0.44 s; recovering to 90 % took 0.2-0.7 s) and to ~2x (2-4x in a third
+// of them) after it - and with it the authority. Two things deal with it:
+//   - the tracker marks the first box it publishes after re-initialising (Detection2D id
+//     "reanchored"; the simulator tracker and drone_tracker's target_observation.h alike).
+//     The node passes the mark to LesoStack::visionUpdate, which hands it to the estimator
+//     with the first frame its channels accept. Far out - with a fit to carry, and the box
+//     growing less than settle_growth over settle_time: beyond about 53 m at 20 m/s - the
+//     frames of the settling time are skipped from the marked one on: the last fit is
+//     carried, and the fit restarts on the settled frames alone (a new stretch; its first
+//     fit waits for seven frames, so that the robust pass can reject a bad frame - until it
+//     is made the gate is blind). Closer in the frames are worth more than the carried fit
+//     and the gate below has the step;
+//   - the gate, for a tracker that does not mark (and it was all there was until
+//     2026-12-02): the newest frame is judged against the last fit carried to its stamp with
+//     the model above (update); a frame off by more than max(gate_min, gate_grow x eta x
+//     frame period, gate_px / size, 1.1 x the gap uncertainty) stays out of the fits, and
+//     four in a row with the same offset are a level step. Closer in the step frames go
+//     back into the fits at the new level and the older frames move there too (not within
+//     kReanchorHold of the last one: the tracker's filter builds its lag up again and those
+//     frames would pass for a second step); far out the settling time is skipped as above.
+//     The gate alone caught 16 of the 78 (on 15 flights; 13 of them beyond 50 m): a jump
+//     under about 3 px of the box (9-11 %) falls under its threshold within two or three
+//     frames as the box settles and is fitted; a downward one of that size passes it at once.
+// With the mark the skip starts on 62 of the 78 (the other 16 came before there was a fit
+// to carry - 15 - or their marked frame never reached the stack); with the mark the gate
+// itself keeps 0 frames out at 4-80 m (within 7 s before the pass: 1 of 17,485 frames in
+// 2.5-80 m; 16 of 17,536 including the last frames inside 2.5 m, where 5 are post-contact).
+// Over the 1.5 s after each
+// of the 78 the mean relative error of the expansion (median over them) is 0.28 with the
+// mark, 0.53 without it, 1.08 for the EtaFilter; the worst error's median 0.75, 1.10,
+// 8.73. A mark without any step costs the carried settling time and the restart only
+// (exact sizes: within 6 % of what the fit carried anyway).
+// On synthetic changes (test/leso_eta_gate_test.cpp, leso_eta_slope_test.cpp; 2 % size
+// noise) it stays within 18-38 % of the truth from the fifth frame on through an at-once
+// level step of +-10..30 % at 12-35 m (the ungated estimator: 56-296 %), within 2-25 %
+// while a far step is carried and 4-24 % over the eight fits after the restart, within 7 %
+// through a single frame 10-40 % off (5-171 %); a re-initialisation of the recordings'
+// shape (+13 % at once, +5 % settled) at 50 m: 32 % with the mark against 61 % without; a
+// step of 7-8 % that the gate lets through: through the stack with exact sizes 1 % with
+// the mark against 148 % without, with 3 % noise 12 % against 180 %. A dropout costs
+// nothing extra (the frames after it are not gated; the last fit is carried until five
+// new frames are in, nothing is fitted across the gap), a target that is passed brings the
+// expansion down as the ungated one does within a frame or two, and a ramp of the
+// regressor's size is growth for as long as it lasts (a +30 % / 0.3 s ramp at 35 m: 2.3 x
+// for a moment against 5.7 ungated).
+// Reference for the tests: the SlopeEta class of test/leso_eta_slope_reference.py (the same
+// rules, in Python; it also prints the golden tables of test/leso_eta_slope_test.cpp). The
+// ring keeps frames 0.2 s longer than the longest window (0.2 s in both): no fit sees them.
+struct EtaSlopeConfig {
+    double window_min = 0.3;    // s, shortest fit window
+    double window_max = 1.5;    // s, longest fit window
+    double window_gain = 0.4;   // s: window = clamp(gain / eta, min, max) - ln(size) changes
+                                // by about `gain` over the window: long far out, short close in
+    double reject_sigma = 3.0;  // robust sigmas beyond which a point is dropped; 0 = off
+    double carry_max = 0.5;     // s, longest carry of the fit to "now" without a new frame
+    double eta_max = 20.0;      // 1/s
+    double eta_start = 0.15;    // 1/s, eta assumed for the window rule before the first fit
+    double size_tau = 0.10;     // s, time constant of the tracker's box-size filter, undone;
+                                // 0 = the tracker publishes its regressor's size unfiltered
+    // The gate on the newest frame (EtaSlopeEstimator::update): it may enter a fit only within
+    // max(gate_min, gate_grow * eta * frame period, gate_px / size, 1.1 x the gap uncertainty)
+    // of where the last fit and the tracker's filter predict it.
+    int gate_frames = 12;       // frames of interval the prediction may span (0.4 s); 0 = no gate
+    double gate_min = 0.03;     // ln(size)
+    double gate_grow = 1.0;     // the model's own error grows with the growth per frame
+    double gate_px = 3.0;       // px: genuine growth of a small box arrives in 1 px steps
+    double width_carry_cap = 0.75;   // eta dt of the width carry at most this (gain <= 4)
+    // A level step is the tracker re-initialising its box (from its detector's): the published
+    // size then moves on from the detector's box to the tracker's own for about settle_time. Far
+    // out, where the box grows less than settle_growth over that time, those frames say less about
+    // the expansion than the last fit carried does: they are skipped and the fit restarts on what
+    // comes after. Closer in the step frames are moved to the new level and fitted as they are.
+    // The skip starts with the box the tracker marks as re-initialised (update's tracker_reinit)
+    // or, unmarked, when the gate has found the step.
+    double settle_time = 0.4;   // s; 0 = never skipped
+    double settle_growth = 0.15;   // ln(size) the box may grow over the settling time
+};
+
+class EtaSlopeEstimator {
+public:
+    // Enough frames for the longest window well above 30 Hz (160 frames = 1.6 s at 100 Hz).
+    static constexpr int kCapacity = 160;
+    static constexpr int kMinFrames = 5;       // a parabola is worth fitting from 5 points
+    // Consecutive gated frames whose offsets agree, that make a level step (below).
+    static constexpr int kReanchorFrames = 4;
+    static constexpr double kReanchorHold = 0.3;  // s, no second level step within this of the last one
+    // The tracker's frame period, for undoing its box-size filter and predicting a frame: it
+    // only tells at more than about 3 1/s of growth (inside 5 m), where the result differs by
+    // a few percent between 20 and 30 Hz.
+    static constexpr double kSizeFramePeriod = 1.0 / 30.0;
+
+    explicit EtaSlopeEstimator(const EtaSlopeConfig& cfg = EtaSlopeConfig()) : cfg_(cfg) {}
+
+    void reset()
+    {
+        count_ = head_ = 0;
+        flagged_.fill(false);
+        n_off_ = 0;
+        n_still_ = 0;
+        off_.fill(0.0);
+        t_run_ = -1.0;
+        predicted_run_ = y_run_ = 0.0;
+        stopped_ = false;
+        t_reanchor_ = -1.0;
+        t_settle_ = -1.0;
+        settling_ = false;
+        fresh_ = false;
+        n_reinit_ = 0;
+        t_since_ = -1.0;
+        has_fit_ = false;
+        eta_meas_ = window_ = sigma_ = 0.0;
+        nfit_ = 0;
+        fit_a_ = fit_b_ = fit_c_ = 0.0;
+        t_latest_ = t_fit_ = t_width_ = -1.0;
+        width_latest_ = 0.0;
+        slope_raw_ = 0.0;
+        n_gated_ = n_reanchored_ = n_released_ = 0;
+    }
+
+    bool hasFrames() const { return count_ > 0; }
+    bool initialized() const { return has_fit_; }       // at least one fit
+    double measured() const { return eta_meas_; }       // 1/s, expansion at the newest frame of the last
+                                                        // fit (>= 0), the size filter undone (u = 0)
+    double lastStamp() const { return t_latest_; }      // stamp of the newest frame
+    double lastFitStamp() const { return t_fit_; }      // stamp of the newest frame of the last fit
+    double window() const { return window_; }           // s, window of the last fit
+    double fitSigma() const { return sigma_; }          // rms residual of the last fit (ln size)
+    int fitFrames() const { return nfit_; }
+    int gatedFrames() const { return n_gated_; }        // frames the gate kept out of the fits, in all
+    int reanchors() const { return n_reanchored_; }     // box level steps the gate removed, in all
+    int releases() const { return n_released_; }        // runs of gated frames the gate gave up on, in all
+    int reinits() const { return n_reinit_; }          // boxes the tracker marked as re-initialised, skipped far out
+
+    // A box measured at t_stamp, width and height in px. Frames arrive in stamp order; a
+    // frame stamped before the newest one is ignored, a frame replayed within 4 ms of the
+    // newest one too, and so is a degenerate box (width or height not above 1 px): it is no
+    // measurement of the target. tracker_reinit: the tracker re-initialised its box on this
+    // frame (the first frame after a loss, marked by the tracker; see the settling skip).
+    // Returns true when the frame was consumed (stored or skipped in an active settle_time),
+    // false when ignored before reaching the estimator state.
+    bool update(double width_px, double height_px, double t_stamp, bool tracker_reinit = false)
+    {
+        if (hasFrames() && t_stamp < t_latest_)
+            return false;
+        if (!(width_px > 1.0) || !(height_px > 1.0))
+            return false;
+        // the same measurement a moment later (a replayed frame within 4 ms): no new information,
+        // and as more points at one instant it would only weigh that instant up
+        if (hasFrames() && t_stamp - t_latest_ < 0.12 * kSizeFramePeriod)
+            return false;
+        const double size = std::sqrt(width_px * height_px);
+        if (!std::isfinite(size) || !std::isfinite(t_stamp))
+            return false;
+        const double D = kSizeFramePeriod;
+        // A level step far out is the tracker re-initialising its box, which then settles for
+        // about settle_time: the frames of that time are no measurement of the expansion and
+        // are not stored - the last fit is carried -, and the first frame after them starts a
+        // new stretch (the gap rule below): the fit restarts on the settled frames. The tracker
+        // says so itself (tracker_reinit), or the gate finds it (the re-anchor further down,
+        // after four gated frames). Only with a fit to carry, and only where the box grows less
+        // than settle_growth over the settling time (closer in the frames are worth more than
+        // the stale fit).
+        if (tracker_reinit && has_fit_ && cfg_.settle_time > 0.0) {
+            double e0 = 0.0, level = 1.0;
+            undoSizeFilter(slope_raw_, 0.0, e0, level);
+            if (e0 * cfg_.settle_time <= cfg_.settle_growth) {
+                const double span = std::max(cfg_.settle_time, 3.0 * D);
+                t_settle_ = settling_ ? std::max(t_settle_, t_stamp + span) : (t_stamp + span);
+                settling_ = true;
+                n_off_ = 0;
+                ++n_reinit_;
+            }
+        }
+        if (settling_) {
+            if (t_stamp < t_settle_)
+                return true;
+            t_settle_ = -1.0;
+            settling_ = false;
+            fresh_ = true;
+            stopped_ = false;
+            flagged_.fill(false);
+        }
+        // a gap of three frames or more (a dropout, not a lost frame): what came before it is
+        // not fitted together with what comes after
+        if (!hasFrames() || t_stamp - t_latest_ >= 2.5 * D)
+            t_since_ = t_stamp;
+        // ring buffer: newest at (head_ + count_ - 1) % kCapacity
+        if (count_ == kCapacity) {
+            head_ = (head_ + 1) % kCapacity;
+            --count_;
+        }
+        const int at = (head_ + count_) % kCapacity;
+        t_[at] = t_stamp;
+        y_[at] = std::log(size);
+        flagged_[at] = false;
+        ++count_;
+        t_latest_ = t_stamp;
+
+        // The gate: the newest frame against the last fit carried to its stamp with the
+        // estimator's own model. Off by more than the threshold in ln(size), it is a step or a
+        // glitch of the box, not expansion: it is flagged and stays out of the fits.
+
+        double dy = 0.0, predicted = 0.0;
+        if (has_fit_ && count_ >= 2) {
+            double e0 = 0.0, level = 1.0;
+            undoSizeFilter(slope_raw_, 0.0, e0, level);
+            predicted = e0 * D;
+            dy = y_[at] - y_[(at + kCapacity - 1) % kCapacity];    // this frame's growth, ln size
+        }
+        // dy also tells a box that stopped growing (the target is passed) from one that changed
+        // level: the first does not grow frame to frame, the second grows on after the jump.
+        // for the window only: a box that grows less than half of what the fit grows it by
+        // (when that is 2 % a frame or more), or that clearly shrinks (3 % a frame: past the
+        // closest approach) is slowing down - the window must not reach back for it
+        const bool slowing = has_fit_ && count_ >= 2 &&
+                             ((predicted >= 0.02 && dy < 0.5 * predicted) || dy < -cfg_.gate_min);
+        bool gated = false;
+        if (cfg_.gate_frames > 0 && has_fit_ && !fresh_) {
+            const int k = std::max(1, static_cast<int>(std::lround((t_stamp - t_fit_) / D)));
+            double yRun = 0.0, yStall = 0.0;
+            if (k <= cfg_.gate_frames && predict(k, yRun, yStall)) {
+                const double offset = y_[at] - yRun;
+                double e0 = 0.0, level = 1.0;
+                undoSizeFilter(slope_raw_, 0.0, e0, level);
+                // (the fit's own residual is not in it: a poor fit must not blind the gate)
+                // what a tracker that stalled meanwhile could explain: only where it can have
+                // stalled, i.e. fewer frames delivered since the newest frame of the last fit than
+                // frame periods passed. A run of gated frames is not a delivery gap - with the
+                // bound on, the frame that ends such a run passes a threshold widened for nothing,
+                // and the fit bridges the hole the run left and reads growth that is not there.
+                int delivered = 0;
+                for (int i = count_ - 2; i >= 0; --i) {
+                    const int j = (head_ + i) % kCapacity;
+                    if (!(t_[j] > t_fit_))
+                        break;
+                    ++delivered;
+                }
+                const double stall = (delivered < k - 1) ? 1.1 * std::abs(yStall - yRun) : 0.0;
+                const double threshold = std::max(
+                    std::max(cfg_.gate_min, std::max(cfg_.gate_grow * e0 * D, cfg_.gate_px / size)), stall);
+                if (stopped_) {
+                    // the box was found stopped (the target is passed): nothing is gated until a
+                    // frame is consistent with the fit again (gating it frame by frame only froze
+                    // the fit and the held width after the pass)
+                    if (std::abs(offset) <= threshold)
+                        stopped_ = false;
+                } else if (std::abs(offset) > threshold) {
+                    flagged_[at] = true;
+                    ++n_gated_;
+                    if (n_off_ == 0) {
+                        t_run_ = t_stamp;                  // the run of gated frames this frame starts or goes on
+                        predicted_run_ = predicted;        // what the box should grow per frame if nothing changed
+                        y_run_ = y_[at];
+                        n_still_ = 0;
+                    }
+                    // two gated frames in a row that do not grow and sit below the carried fit:
+                    // the box stopped (the target is passed) - the frames go back into the fit at
+                    // once, the expansion comes down. Below the fit is what tells it from a kick
+                    // that entered the tracker's filter, whose frames shrink too but stay above it.
+                    n_still_ = (offset < 0.0 && dy < std::max(0.25 * predicted_run_, 0.003)) ? n_still_ + 1 : 0;
+                    off_[n_off_ % kReanchorFrames] = offset;    // the last kReanchorFrames offsets
+                    ++n_off_;
+                    // kReanchorFrames gated frames in a row. The box changed level (a tracker
+                    // re-initialisation) when the offsets share a sign and either agree or the box
+                    // grows on after the change about as before it (a quarter to three quarters
+                    // short of it: the tracker's filter builds its lag up again after its
+                    // re-initialisation, which drifts the offsets): a level step is no expansion -
+                    // move the older frames to the new level and fit on. Otherwise, below the fit
+                    // or of both signs: the box stopped growing or a transient passed - take the
+                    // frames as they are, so the fit sees it. Otherwise above the fit (a ramp, a
+                    // fit gone stale): hold, as the fit stands, up to three times as long - then
+                    // the frames are taken as they are too.
+                    if (n_still_ >= 2) {
+                        unflagRun();
+                        ++n_released_;
+                        stopped_ = true;
+                    } else if (n_off_ >= kReanchorFrames) {
+                        double sorted[kReanchorFrames];
+                        std::copy(off_.begin(), off_.end(), sorted);
+                        std::sort(sorted, sorted + kReanchorFrames);
+                        const double median = 0.5 * (sorted[kReanchorFrames / 2 - 1] + sorted[kReanchorFrames / 2]);
+                        const bool sameSign = sorted[0] > 0.0 || sorted[kReanchorFrames - 1] < 0.0;
+                        const bool agree = sorted[kReanchorFrames - 1] - sorted[0] <= std::max(0.4 * std::abs(median), 0.02);
+                        const double grownPerFrame = (y_[at] - y_run_) / (kReanchorFrames - 1);
+                        const bool growsAsBefore = grownPerFrame >= 0.25 * predicted_run_ && grownPerFrame <= 1.75 * predicted_run_ + 0.02;
+                        // Not within kReanchorHold of the last one: for about 0.3 s after a
+                        // re-initialisation the tracker's filter builds its lag up again, the
+                        // published box grows slower than the fit grows it, and those frames below
+                        // the fit would pass for a second step (given back, the fit sees the slower
+                        // growth as it is).
+                        const bool levelStep = sameSign && (agree || growsAsBefore) && t_stamp - t_reanchor_ >= kReanchorHold;
+                        if (levelStep && cfg_.settle_time > 0.0 && e0 * cfg_.settle_time <= cfg_.settle_growth) {
+                            // Far out (EtaSlopeConfig::settle_time): the box is still settling on its
+                            // new level for longer than the growth over that time says anything - the
+                            // frames of that time are skipped (the top of update), the last fit is
+                            // carried, and the fit restarts on the settled frames alone (the skip is a
+                            // gap: nothing is fitted across it); the frames of the run stay out
+                            // (a decision that came late leaves at least three frame periods after
+                            // the last stored frame: the gap rule must see a gap)
+                            t_reanchor_ = t_stamp;
+                            t_settle_ = std::max(t_run_ + cfg_.settle_time, t_stamp + 3.0 * D);
+                            settling_ = true;
+                            n_off_ = 0;
+                            ++n_reanchored_;
+                        } else if (levelStep) {
+                            // closer in: the run's frames are at the new level, everything before
+                            // it moves there too, and the fit goes on over both
+                            t_reanchor_ = t_stamp;
+                            for (int i = 0; i < count_; ++i) {
+                                const int j = (head_ + i) % kCapacity;
+                                if (flagged_[j]) {
+                                    if (t_[j] >= t_run_)
+                                        flagged_[j] = false;  // the run: at the new level
+                                } else {
+                                    y_[j] += median;          // everything before it
+                                }
+                            }
+                            n_off_ = 0;
+                            ++n_reanchored_;
+                        } else if (!(median > 0.0 && sameSign) || n_off_ >= 3 * kReanchorFrames) {
+                            unflagRun();
+                            ++n_released_;
+                        }
+                    }
+                } else {
+                    n_off_ = 0;
+                }
+                gated = true;
+            }
+        }
+        if (!gated) {
+            n_off_ = 0;
+            // nothing to predict from (the last fit is older than the horizon): holding on to
+            // the flags would only keep the fit from resuming
+            if (has_fit_ && cfg_.gate_frames > 0 && t_stamp - t_fit_ > cfg_.gate_frames * D)
+                flagged_.fill(false);
+        }
+
+        // The width held for b0: the newest frame's, with the size filter undone; a gated
+        // frame does not replace it.
+        if (!flagged_[at]) {
+            double e0 = 0.0, level = 1.0;
+            if (has_fit_)
+                undoSizeFilter(slope_raw_, 0.0, e0, level);
+            width_latest_ = std::max(width_px, 1.0) * level;
+            t_width_ = t_stamp;
+        }
+
+        // frames older than the longest window can never enter a fit again
+        while (count_ > 1 && t_[head_] < t_stamp - cfg_.window_max - 0.2) {
+            head_ = (head_ + 1) % kCapacity;
+            --count_;
+        }
+        const double span_all = t_stamp - t_[head_];
+        if (span_all < cfg_.window_min)
+            return true;                             // start-up: no full short window yet
+        // window rule on the previous fit (eta_start before the first one or right after a skip):
+        // long when eta is small and short when it is large; kept as it was when the box does
+        // not grow (keyed on eta = 0 it would jump to the longest window and fit the growth
+        // before the pass); the window grows with the data
+        double window;
+        if (!has_fit_ || fresh_)
+            window = clamp(cfg_.window_gain / cfg_.eta_start, cfg_.window_min, cfg_.window_max);
+        else if (slope_raw_ > 0.0 && !slowing)
+            window = clamp(cfg_.window_gain / std::max(eta_meas_, 0.02), cfg_.window_min, cfg_.window_max);
+        else
+            window = window_;                      // the box does not grow, or grows less than half of what the fit grows it: as it was
+        window = std::min(window, span_all);
+        const double oldest = std::max(t_stamp - window, t_since_);
+
+        // the frames inside the window, newest first, without the gated ones. Fewer than a fit
+        // needs: no fit this time - the last fit stands and is carried (eta(), widthAt()), and
+        // the gate keeps judging new frames against it - until enough consistent frames arrive,
+        // or the last fit is older than the horizon (above).
+        std::array<int, kCapacity> idx{};
+        int n = 0;
+        for (int i = count_ - 1; i >= 0; --i) {
+            const int j = (head_ + i) % kCapacity;
+            if (t_[j] < oldest)
+                break;
+            if (!flagged_[j])
+                idx[n++] = j;
+        }
+        // After a skip the first fit waits for two more frames: the robust pass (below) needs
+        // seven to be able to reject a bad frame, and until the fit is made the gate is blind
+        // (the last fit is older than its horizon).
+        if (n < kMinFrames + (fresh_ ? 2 : 0))
+            return true;
+        // The fit is evaluated at the newest frame it uses, never at the stamp of a gated frame
+        // (that would be an extrapolation to a time without data).
+        const double t_ref = t_[idx[0]];
+
+        std::array<double, kCapacity> x{}, r{}, tmp{};
+        double a = 0.0, b = 0.0, c = 0.0;
+        if (!parabola(idx, n, t_ref, window, x, a, b, c))
+            return true;
+        if (cfg_.reject_sigma > 0.0 && n >= kMinFrames + 2) {
+            // one robust pass: points off the fit by more than reject_sigma robust sigmas
+            // (at least 0.004 in ln size) are dropped
+            for (int i = 0; i < n; ++i)
+                r[i] = y_[idx[i]] - (a + b * x[i] + c * x[i] * x[i]);
+            const double med = median(tmp, r, n);
+            for (int i = 0; i < n; ++i)
+                tmp[i] = std::abs(r[i] - med);
+            const double mad = median(tmp, tmp, n);
+            const double threshold = std::max(cfg_.reject_sigma * 1.4826 * mad, 0.004);
+            std::array<int, kCapacity> kept{};
+            int m = 0;
+            for (int i = 0; i < n; ++i)
+                if (std::abs(r[i]) <= threshold)
+                    kept[m++] = idx[i];
+            if (m >= kMinFrames && m < n) {
+                n = m;
+                idx = kept;
+                if (!parabola(idx, n, t_ref, window, x, a, b, c))
+                    return true;
+            }
+        }
+        double ss = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double e = y_[idx[i]] - (a + b * x[i] + c * x[i] * x[i]);
+            ss += e * e;
+        }
+        sigma_ = n > 3 ? std::sqrt(ss / n) : 0.0;
+        // slope of ln(size) at the newest frame of the fit (x = 0), per second: what the
+        // tracker's filtered size does; undoSizeFilter turns it into the expansion
+        slope_raw_ = b / window;
+        double level = 1.0;
+        undoSizeFilter(slope_raw_, 0.0, eta_meas_, level);
+        if (idx[0] == at)                             // this frame is in the fit: its width is held
+            width_latest_ = std::max(width_px, 1.0) * level;
+        window_ = window;
+        nfit_ = n;
+        fit_a_ = a; fit_b_ = b; fit_c_ = c;
+        t_fit_ = t_ref;
+        has_fit_ = true;
+        fresh_ = false;
+        return true;
+    }
+
+    // eta at time t: the fitted value carried from the newest frame of the last fit over
+    // dt = t - t_fit (at most carry_max) with d eta / dt = eta^2 + u eta.
+    double eta(double t, double u = 0.0) const
+    {
+        if (!has_fit_)
+            return 0.0;
+        const double dt = std::clamp(t - t_fit_, 0.0, cfg_.carry_max);
+        const double uu = (std::isfinite(u) && std::abs(u) > 1e-9) ? u : 0.0;
+        double e0 = eta_meas_, level = 1.0;
+        undoSizeFilter(slope_raw_, uu, e0, level);
+        if (uu != 0.0) {
+            const double ud = std::clamp(uu * dt, -30.0, 30.0);
+            const double growth = std::exp(ud);
+            const double den = 1.0 - e0 * (growth - 1.0) / uu;
+            if (den <= 0.1)
+                return cfg_.eta_max;
+            return std::min(e0 * growth / den, cfg_.eta_max);
+        }
+        if (e0 * dt >= 0.9)
+            return cfg_.eta_max;
+        return std::min(e0 / (1.0 - e0 * dt), cfg_.eta_max);
+    }
+
+    // The box width at time t: the newest ungated width - with the tracker's size filter undone
+    // - grown on with the expansion, s(t) = s / (1 - eta dt) (exact for a constant closing
+    // speed), by at most 1 / (1 - width_carry_cap).
+    double widthAt(double t, double u = 0.0) const
+    {
+        if (!hasFrames())
+            return 0.0;
+        // grown from the frame whose width is held; while newer frames are gated (not held) only
+        // over the latency since the newest of them, not over the whole run
+        const double dt = std::clamp(std::min(t - t_width_, (t - t_latest_) + 0.10), 0.0, cfg_.carry_max);
+        if (!has_fit_)
+            return width_latest_;
+        double e0 = eta_meas_, level = 1.0;
+        undoSizeFilter(slope_raw_, (std::isfinite(u) && std::abs(u) > 1e-9) ? u : 0.0, e0, level);
+        return width_latest_ / std::max(1.0 - e0 * dt, 1.0 - cfg_.width_carry_cap);
+    }
+
+    // slope of ln(size) at the newest frame of the last fit as the tracker's filtered size has it (1/s)
+    double rawSlope() const { return slope_raw_; }
+
+private:
+    // the frames of the current run of gated frames go back into the fits
+    void unflagRun()
+    {
+        for (int i = 0; i < count_; ++i) {
+            const int j = (head_ + i) % kCapacity;
+            if (flagged_[j] && t_[j] >= t_run_)
+                flagged_[j] = false;
+        }
+        n_off_ = 0;
+    }
+
+    // What the last fit and the tracker's filter expect at k frame periods after the fit:
+    // yRun if the tracker kept running (k filter steps behind an unfiltered size that grows as
+    // S / (1 - eta k D): a constant closing speed), yStall if it stalled and steps once now.
+    // The two bound what a dropout can do to the published size. False when that is too far
+    // ahead to predict, when the box shrinks (the model knows no shrinking; a box that shrinks
+    // is past the pass or leaving: nothing to gate) or when the growth is faster than the model
+    // holds.
+    bool predict(int k, double& yRun, double& yStall) const
+    {
+        const double D = kSizeFramePeriod;
+        if (k < 1 || k > cfg_.gate_frames)
+            return false;
+        double e0 = 0.0, level = 1.0;
+        undoSizeFilter(slope_raw_, 0.0, e0, level);
+        if (!(e0 > 0.0) || e0 * k * D >= 0.9)
+            return false;
+        const double lr = cfg_.size_tau > 0.0 ? D / (cfg_.size_tau + D) : 1.0;
+        const double m0 = std::exp(fit_a_), s0 = m0 * level;
+        double m = m0;
+        for (int i = 1; i <= k; ++i)
+            m = m * (1.0 - lr) + lr * (s0 / (1.0 - e0 * i * D));
+        yRun = std::log(std::max(m, 1.0));
+        yStall = std::log(std::max(m0 * (1.0 - lr) + lr * s0 / (1.0 - e0 * k * D), 1.0));
+        return std::isfinite(yRun) && std::isfinite(yStall);
+    }
+
+    // The tracker's box size is a filtered copy of what its regressor sees (see the note
+    // above the struct). A filter of time constant tau at frame period D obeys
+    // m' = (S - m) / tau, so from the slope s of ln(m) at the newest frame
+    //   size over filtered size   level = 1 + (tau / D) (1 - e^{-s D})   (exact for it)
+    //   expansion                  eta = s + (eta^2 + u eta) / K,  K = level / (tau e^{-s D})
+    // the curvature of ln(S) being d eta / dt = eta^2 + u eta, the model the estimate is
+    // carried with; a first-order result in tau * eta (with the exact local slope of the filter
+    // it reads 4 % high at eta 2, 18 % at eta 4, 43 % at eta 6). The root of
+    // K e^2 - (K - u) e + K s = 0 that tends to s as tau -> 0; with b = max(K - u, 2 sqrt(K s))
+    // it is written without cancellation and stays continuous where the two roots meet
+    // (s = K / 4 for u = 0: 3.85 1/s with tau 0.10 s at 30 Hz): beyond it the growth is faster
+    // than the model holds and the estimate is sqrt(K s). The gain d eta / d s is unbounded at
+    // that point (slope noise of 0.1 1/s gives about +-0.5 there, where every eta-keyed gate is
+    // saturated). A shrinking box (s <= 0) keeps its slope; its level is held to at least 1 / 2
+    // (a box leaving the frame is not halved again). For slow growth this is the first-order
+    // filter in continuous time: level = 1 + tau s. tau is fixed while the tracker's lr is
+    // 0.348 x score x scale penalty: at lr 0.22 .. 0.348 (0.25 on the recordings) the expansion
+    // comes out about -5 .. +6 % off at 5 m.
+    void undoSizeFilter(double s, double u, double& eta, double& level) const
+    {
+        const double tau = cfg_.size_tau;
+        if (!std::isfinite(s)) {
+            eta = 0.0;
+            level = 1.0;
+            return;
+        }
+        if (!(tau > 0.0)) {
+            eta = clamp(s, 0.0, cfg_.eta_max);
+            level = 1.0;
+            return;
+        }
+        const double D = kSizeFramePeriod;
+        const double g = std::exp(-std::clamp(s, -0.9 / tau, 60.0 / D) * D);   // e^{-s D}
+        level = std::clamp(1.0 + (tau / D) * (1.0 - g), 0.5, 1.0 + tau / D);
+        if (s <= 0.0) {
+            eta = clamp(s, 0.0, cfg_.eta_max);
+            return;
+        }
+        const double k = level / (tau * g);
+        const double b = std::max(k - (std::isfinite(u) ? u : 0.0), 2.0 * std::sqrt(k * s));
+        eta = clamp(2.0 * k * s / (b + std::sqrt(std::max(b * b - 4.0 * k * s, 0.0))), 0.0, cfg_.eta_max);
+    }
+
+    // the median of v[0..n) (the mean of the two middle values when n is even); scratch is
+    // a spare buffer of the same size
+    static double median(std::array<double, kCapacity>& scratch, const std::array<double, kCapacity>& v, int n)
+    {
+        for (int i = 0; i < n; ++i)
+            scratch[i] = v[i];
+        std::nth_element(scratch.begin(), scratch.begin() + n / 2, scratch.begin() + n);
+        const double hi = scratch[n / 2];
+        if (n % 2 == 1)
+            return hi;
+        const double lo = *std::max_element(scratch.begin(), scratch.begin() + n / 2);
+        return 0.5 * (lo + hi);
+    }
+
+    // Least squares y = a + b x + c x^2 over the n indexed frames, x = (stamp - t_ref) /
+    // window in [-1, 0]. False when the system is singular.
+    bool parabola(const std::array<int, kCapacity>& idx, int n, double t_ref, double window,
+                  std::array<double, kCapacity>& x, double& a, double& b, double& c) const
+    {
+        double s[5] = {0, 0, 0, 0, 0}, q[3] = {0, 0, 0};
+        for (int i = 0; i < n; ++i) {
+            const double xi = (t_[idx[i]] - t_ref) / window;
+            x[i] = xi;
+            const double yi = y_[idx[i]];
+            double xp = 1.0;
+            for (int k = 0; k < 5; ++k) {
+                s[k] += xp;
+                if (k < 3)
+                    q[k] += xp * yi;
+                xp *= xi;
+            }
+        }
+        // normal equations S [a b c]^T = Q, Gaussian elimination with partial pivoting
+        double m[3][4] = {{s[0], s[1], s[2], q[0]}, {s[1], s[2], s[3], q[1]}, {s[2], s[3], s[4], q[2]}};
+        for (int col = 0; col < 3; ++col) {
+            int piv = col;
+            for (int row = col + 1; row < 3; ++row)
+                if (std::abs(m[row][col]) > std::abs(m[piv][col]))
+                    piv = row;
+            if (!(std::abs(m[piv][col]) > 1e-12 * std::max(s[0], 1.0)))
+                return false;
+            if (piv != col)
+                for (int k = col; k < 4; ++k)
+                    std::swap(m[piv][k], m[col][k]);
+            for (int row = col + 1; row < 3; ++row) {
+                const double f = m[row][col] / m[col][col];
+                for (int k = col; k < 4; ++k)
+                    m[row][k] -= f * m[col][k];
+            }
+        }
+        c = m[2][3] / m[2][2];
+        b = (m[1][3] - m[1][2] * c) / m[1][1];
+        a = (m[0][3] - m[0][2] * c - m[0][1] * b) / m[0][0];
+        return std::isfinite(a) && std::isfinite(b) && std::isfinite(c);
+    }
+
+    EtaSlopeConfig cfg_;
+    std::array<double, kCapacity> t_{}, y_{};   // stamps and ln sizes, ring
+    std::array<bool, kCapacity> flagged_{};     // frames the gate keeps out of the fits
+    std::array<double, kReanchorFrames> off_{}; // offsets of the last gated frames
+    int count_ = 0, head_ = 0;                   // frames in the ring, index of the oldest
+    int n_off_ = 0;                              // gated frames in a row
+    int n_still_ = 0;                            // ... of those, the last ones that did not grow
+    bool has_fit_ = false;
+    double eta_meas_ = 0.0, window_ = 0.0, sigma_ = 0.0;
+    int nfit_ = 0;
+    double slope_raw_ = 0.0;                    // 1/s, slope of ln(size) at the newest fitted frame
+    double fit_a_ = 0.0, fit_b_ = 0.0, fit_c_ = 0.0;   // the last fit, y = a + b x + c x^2
+    double t_latest_ = -1.0;                    // stamp of the newest frame
+    double t_fit_ = -1.0;                       // stamp of the newest frame of the last fit
+    double t_width_ = -1.0;                     // stamp of the frame whose width is held
+    double t_run_ = -1.0;                       // stamp of the first frame of the current run of gated frames
+    double predicted_run_ = 0.0, y_run_ = 0.0;   // at its start: growth the fit expected per frame, ln size
+    double t_since_ = -1.0;                     // stamp of the first frame after the last gap: fits start there
+    bool stopped_ = false;                       // the box was found stopped: no gating until consistent again
+    double t_reanchor_ = -1.0;                   // stamp of the last level step removed
+    double t_settle_ = -1.0;                     // frames before this are skipped: a level step far out is settling
+    bool settling_ = false;                      // active settle-skip flag (independent of timestamp sign)
+    bool fresh_ = false;                          // a skip just ended: the first new fit needs two more frames
+    int n_reinit_ = 0;                            // marked boxes that started a skip, in all
+    double width_latest_ = 0.0;                 // px, the tracker's size filter undone
+    int n_gated_ = 0, n_reanchored_ = 0, n_released_ = 0;
+};
+
+// ---------------------------------------------------------------------------
 // Guidance-side configuration (all node-tunable: leso.* parameters).
 // ---------------------------------------------------------------------------
 struct LesoParams {
@@ -497,7 +1216,37 @@ struct LesoParams {
     double eta_q = 0.02;            // (1/s)^2/s (HARNESS; AirSim yaml 0.01)
     double eta_sigma_frac = 0.0;    // multiplicative 1-sigma (HARNESS; AirSim 0.15)
     double eta_r_floor = 0.01;      // absolute r floor
+    // ---- optical expansion eta and the observer's input scale b0 (~1/R) ----
+    enum class EtaEstimator { Kalman, Slope };
+    enum class B0Source { SizeMedian, SizeEta, Eta };
+    EtaEstimator eta_estimator = EtaEstimator::Slope;      // EtaSlopeEstimator; Kalman = the EtaFilter
+    // SizeMedian: median-of-5 box width over the width prior (as before 2026-11-30);
+    // SizeEta:   the same scale, the newest width carried over the box latency with the
+    //            measured expansion (no lag; 1/R within 3% from 80 to 15 m on the
+    //            recordings, against -12..-49% inside 25 m for the median);
+    // Eta:       eta / ownship closing speed, no width prior (-16..-35% low in the
+    //            acceptance orbit: the target's own radial motion).
+    B0Source b0_source = B0Source::SizeEta;
+    double eta_window_min = 0.3;    // s, shortest fit window
+    double eta_window_max = 1.5;    // s, longest fit window
+    double eta_window_gain = 0.4;   // s, window = clamp(gain / eta, min, max)
+    double eta_reject_sigma = 3.0;  // robust sigmas; 0 = no outlier rejection
+    double eta_size_tau = 0.10;    // s, time constant of the tracker's box-size filter, undone
+                                    // by the slope estimator (LesoParams::EtaEstimator::Slope)
+    double eta_carry_max = 0.5;     // s, longest carry of the fit to now
 };
+
+inline EtaSlopeConfig etaSlopeCfg(const LesoParams& p)
+{
+    EtaSlopeConfig c;
+    c.window_min = p.eta_window_min;
+    c.window_max = p.eta_window_max;
+    c.window_gain = p.eta_window_gain;
+    c.reject_sigma = p.eta_reject_sigma;
+    c.carry_max = p.eta_carry_max;
+    c.size_tau = p.eta_size_tau;
+    return c;
+}
 
 // Per-tick guidance output (consumed by AdvancedHybridController + the node).
 struct LesoOutput {
@@ -509,6 +1258,21 @@ struct LesoOutput {
     double lam_az_dot = 0.0, lam_el_dot = 0.0;
     double d_az = 0.0, d_el = 0.0;
     double b0 = 0.0, eta = 0.0;      // size/focal over the fixed width prior (~1/R), 1/t_go
+    double eta_meas = 0.0;          // 1/s, slope fit at the newest frame (not carried)
+    double eta_legacy = 0.0;        // 1/s, the EtaFilter's value (kept running for comparison)
+    double eta_slope_raw = 0.0;     // 1/s, slope of ln(size) as the tracker's filtered size has it
+    int eta_gate_frames = 0;        // frames the gate kept out of the fits since the reset
+    int eta_gate_reanchors = 0;     // box level steps the gate removed since the reset
+    int eta_gate_releases = 0;      // runs of gated frames the gate gave up on since the reset
+    int eta_tracker_reinits = 0;    // boxes the tracker marked as re-initialised whose settling time was skipped
+    double b0_eta = 0.0;            // eta / max(ownship closing speed, vc_own_floor): the scale-free
+                                    // 1/R; before the first fit of the slope estimator, b0_carried
+    double b0_median = 0.0;        // median-of-5 width over the width prior
+    double eta_window = 0.0;        // s, window of the last fit; 0 = no fit yet
+    double eta_fit_sigma = 0.0;     // rms residual of the last fit, ln size
+    double eta_fit_age = 0.0;       // s, now - stamp of the newest frame of the last fit (a frozen
+                                    // fit reads here, however fresh its frames)
+    int eta_fit_n = 0;              // frames in the last fit
     double att = 1.0;              // combined stale/eta attenuation applied
     bool   sft_active = false;     // scale-free terminal engaged this tick
     double a_R_tau = 0.0;          // m/s^2 tau-law axial accel along e_R
@@ -530,18 +1294,24 @@ struct LesoOutput {
 class LesoStack {
 public:
     explicit LesoStack(const LesoParams& p = LesoParams())
-        : p_(p), az_(channelCfg(p)), el_(channelCfg(p)), eta_(etaCfg(p)) {}
+        : p_(p), az_(channelCfg(p)), el_(channelCfg(p)), eta_(etaCfg(p)), slope_(etaSlopeCfg(p)) {}
 
     void setParams(const LesoParams& p) {
         p_ = p;
         az_ = MultiRateLESO3(channelCfg(p));
         el_ = MultiRateLESO3(channelCfg(p));
         eta_ = EtaFilter(etaCfg(p));
+        slope_ = EtaSlopeEstimator(etaSlopeCfg(p));
+        reinit_pending_ = false;
+        fx_latest_ = 0.0;
     }
     void reset(double t_reset = -1.0) {
         az_ = MultiRateLESO3(channelCfg(p_));
         el_ = MultiRateLESO3(channelCfg(p_));
         eta_.reset();
+        slope_.reset();
+        reinit_pending_ = false;
+        fx_latest_ = 0.0;
         x2_az_f_ = 0.0;
         x2_el_f_ = 0.0;
         size_idx_ = 0;
@@ -557,8 +1327,12 @@ public:
 
     // Decoupled LOS measurement (world frame, from the timestamp-matched camera
     // pose + pixel ray) + bbox size. Returns false when the frame was rejected.
+    // tracker_reinit: the tracker re-initialised its box on this frame (its message says so);
+    // it reaches the expansion estimator with the first frame its channels accept.
     bool visionUpdate(double lam_az_meas, double lam_el_meas, double size_px,
-                      double fx, double t_cam, double t_state_now) {
+                      double fx, double t_cam, double t_state_now, double size_y_px = -1.0,
+                      bool tracker_reinit = false) {
+        reinit_pending_ = reinit_pending_ || tracker_reinit;
         sft_bpx_ok_ = sft_bpx_ok_ || (p_.sft_bpx_on > 0.0 && size_px >= p_.sft_bpx_on);
         // launch-phase quarantine: accept the frame (keeps the tracker/dropout
         // bookkeeping) but leave the observer untouched
@@ -598,6 +1372,12 @@ public:
         std::sort(sorted, sorted + 5);
         const double size_med = sorted[n / 2];
         eta_.update(size_med, fx, t_cam);
+        // the slope estimator reads the geometric mean of width and height: the lower
+        // fast scatter (1.7% against 2.2%) and the steadier start-up
+        if (slope_.update(size_px, size_y_px < 0.0 ? size_px : size_y_px, t_cam, reinit_pending_)) {
+            reinit_pending_ = false;
+        }
+        fx_latest_ = fx;
         return true;
     }
 
@@ -612,15 +1392,43 @@ public:
         const double az = az_.lam(), el = el_.lam();
         const Eigen::Vector3d e_az = losEAz(az);
         const Eigen::Vector3d e_el = losEEl(az, el);
+        const Eigen::Vector3d e_R = losRAz(az, el);
+        const double prior = std::max(L_nom, 0.05);
+        // the observer's input scale b0 ~ 1/R, by source (LesoParams::b0_source)
         const double s = eta_.initialized() ? eta_.s() : 0.01;
-        const double b0 = clamp(s / std::max(L_nom, 0.05), 0.02, 2.0);
+        const double b0_median = clamp(s / prior, 0.02, 2.0);
+        const bool slope_eta = (p_.eta_estimator == LesoParams::EtaEstimator::Slope);
+        // d eta / dt = eta^2 + u eta with u = (ownship acceleration along the sight line) /
+        // ownship closing speed: carries the fit over the box latency
+        const double u = (std::isfinite(vc_own) && std::abs(vc_own) > 1.0) ? a_world.dot(e_R) / vc_own : 0.0;
+        const double eta = slope_eta ? slope_.eta(t_now, std::isfinite(u) ? u : 0.0) : eta_.eta();
+        const double b0_carried = (slope_.hasFrames() && fx_latest_ > 0.0)
+            ? clamp(slope_.widthAt(t_now, std::isfinite(u) ? u : 0.0) / fx_latest_ / prior, 0.005, 2.0) : b0_median;
+        // a speed that is not finite gives the floor (std::max would pass the NaN through)
+        const double vc_eta = std::isfinite(vc_own) ? std::max(vc_own, p_.vc_own_floor) : p_.vc_own_floor;
+        const double b0_eta = slope_.initialized()
+            ? clamp(eta / vc_eta, 0.005, 2.0) : b0_carried;
+        const double b0 = (p_.b0_source == LesoParams::B0Source::Eta) ? b0_eta
+            : (p_.b0_source == LesoParams::B0Source::SizeEta) ? b0_carried : b0_median;
         az_.step(dt, t_now, b0, a_world.dot(e_az));
         el_.step(dt, t_now, b0, a_world.dot(e_el));
 
-        const double eta = eta_.eta();
         out.valid = true;
         out.b0 = b0;
         out.eta = eta;
+        out.eta_meas = slope_.measured();
+        out.eta_slope_raw = slope_.rawSlope();
+        out.eta_gate_frames = slope_.gatedFrames();
+        out.eta_gate_reanchors = slope_.reanchors();
+        out.eta_gate_releases = slope_.releases();
+        out.eta_tracker_reinits = slope_.reinits();
+        out.eta_legacy = eta_.eta();
+        out.b0_eta = b0_eta;
+        out.b0_median = b0_median;
+        out.eta_window = slope_.window();
+        out.eta_fit_sigma = slope_.fitSigma();
+        out.eta_fit_n = slope_.fitFrames();
+        out.eta_fit_age = slope_.initialized() ? std::max(t_now - slope_.lastFitStamp(), 0.0) : 0.0;
         out.lam_az = az_.lam();
         out.lam_el = el_.lam();
         out.lam_az_dot = az_.lamDot();
@@ -764,12 +1572,15 @@ private:
     LesoParams p_;
     MultiRateLESO3 az_, el_;
     EtaFilter eta_;
+    EtaSlopeEstimator slope_;       // the expansion estimate (LesoParams::eta_estimator)
+    double fx_latest_ = 0.0;        // px, focal length of the last accepted frame
     double x2_az_f_ = 0.0;         // control-side smoothed lam_dot
     double x2_el_f_ = 0.0;
     double eta_ema_ = 0.0;                      // authority-ramp eta EMA
     bool   sft_bpx_ok_ = false;                 // direct bbox terminal trigger (latched)
     double size_hist_[5] = {0, 0, 0, 0, 0};   // median-of-5 size prefilter
     int size_idx_ = 0;
+    bool reinit_pending_ = false;    // a marked frame was seen; it reaches the expansion estimator with the next frame accepted
     double az_hist_[5] = {0, 0, 0, 0, 0};      // Hampel angle windows
     double el_hist_[5] = {0, 0, 0, 0, 0};
     int hist_idx_ = 0;

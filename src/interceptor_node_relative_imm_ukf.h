@@ -219,6 +219,8 @@ private:
     double leso_raw_t_ = -1.0;        // its header stamp
     double leso_raw_lat_ = 0.0;       // arrival wall time - stamp (transport latency)
     bool leso_raw_valid_ = false;
+    bool leso_reinit_pending_ = false; // a box the tracker marked as re-initialised was seen; it reaches the
+                                       // expansion estimator with the next frame fed to the LESO stack
     double leso_el_term_max_ = 3.0;    // m/s^2 terminal vertical el-term cap
 
     // ---- ROS interfaces ----------------------------------------------------------------------
@@ -395,10 +397,14 @@ private:
     double landed_state_t_ = -1.0;
     // Ground-launch boost configuration (launch.* params; controller enforces the profile).
     bool   launch_enable_ = true;
-    double launch_accel_ = 8.0;
+    bool   launch_attitude_hold_ = true;
+    double launch_thrust_g_ = 2.5;
     double launch_exit_speed_ = 3.0;
+    double launch_min_duration_ = 0.0;
     double launch_max_duration_ = 3.0;
-    double launch_max_tilt_deg_ = 25.0;
+    double launch_accel_ = 8.0;
+    double launch_max_tilt_deg_ = 35.0;
+    bool   launch_stall_warned_ = false;   // the "launch boost timed out" warning went out for this launch
     // Collision detection (AirSim/real HW only): a gyro spike vs the
     // last commanded body rate signals physical contact -> intercept success -> COMPLETED. Gated on
     // !use_simulation_: the ROS2 Python sim has ground-truth range and judges intercept externally.

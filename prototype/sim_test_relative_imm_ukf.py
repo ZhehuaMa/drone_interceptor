@@ -828,8 +828,9 @@ class AdvancedHybridController:
         self.los_rate_slow = 0.0      # EMA of a_own_perp matched to ydot_tc (so dither cancels in a_t_perp_geom)
         self.los_rate_slow = 0.0      # slow EMA of lambda_dot (rejects 0.5Hz dither for turn_sign)
         self.los_rate_slow_tc = 1.5   # s
-        # Ground-launch boost (mirror C++): a ground-triggered mission climbs with at least
-        # launch_accel until exit_speed or the safety timeout; tilt capped near-vertical.
+        # Ground-launch boost (mirror C++, attitude_hold false path only): a ground-triggered
+        # mission climbs with at least launch_accel until exit_speed or the safety timeout; tilt
+        # capped near-vertical. The held boost of launch.attitude_hold (2026-12-02) is not mirrored.
         self.launch_pending = False
         self.launch_active = False
         self.launch_start_t = 0.0
@@ -1142,8 +1143,9 @@ class AdvancedHybridController:
                 a_z = min(a_z, -2.0 * clamp((-el_err - edge) / max(fov_keep - edge, 1e-3), 0.0, 1.0) * 4.0)
             elif el_err > edge and dz_target > 0.0:
                 a_z = max(a_z, 2.0 * clamp((el_err - edge) / max(fov_keep - edge, 1e-3), 0.0, 1.0) * 4.0)
-        # Ground-launch boost (mirror C++): after every vertical override so it cannot be
-        # suppressed; exits on climb rate or the safety timeout; tilt capped near-vertical.
+        # Ground-launch boost (mirror C++, attitude_hold false path only): after every vertical
+        # override so it cannot be suppressed; exits on climb rate or the safety timeout; tilt
+        # capped near-vertical.
         if self.launch_active:
             if v_z >= self.launch_exit_speed or t - self.launch_start_t > self.launch_max_duration:
                 self.launch_active = False
