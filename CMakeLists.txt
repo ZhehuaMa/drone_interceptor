@@ -87,6 +87,12 @@ if(BUILD_TESTING)
     target_link_libraries(controller_launch_hold_test m)
     add_test(NAME controller_launch_hold_test COMMAND controller_launch_hold_test)
 
+    # The latch release of the held launch: the boost ends when the accelerometer shows the craft
+    # accelerating along its axis (on the latch that reading is g cos(tilt), whatever the thrust).
+    add_executable(controller_launch_release_test test/controller_launch_release_test.cpp)
+    target_link_libraries(controller_launch_release_test m)
+    add_test(NAME controller_launch_release_test COMMAND controller_launch_release_test)
+
     add_executable(controller_gimbal_window_test test/controller_gimbal_window_test.cpp)
     target_link_libraries(controller_gimbal_window_test m)
     add_test(NAME controller_gimbal_window_test COMMAND controller_gimbal_window_test)
@@ -98,6 +104,12 @@ if(BUILD_TESTING)
     add_executable(controller_leso_el_term_test test/controller_leso_el_term_test.cpp)
     target_link_libraries(controller_leso_el_term_test m)
     add_test(NAME controller_leso_el_term_test COMMAND controller_leso_el_term_test)
+
+    # Pins the default (acceptance) path and the observer stack bit-for-bit against a table recorded
+    # before the rail-exit change, and the rail-only branches (test/rail_exit_golden.h).
+    add_executable(controller_rail_exit_test test/controller_rail_exit_test.cpp)
+    target_link_libraries(controller_rail_exit_test m)
+    add_test(NAME controller_rail_exit_test COMMAND controller_rail_exit_test)
 
     # The node's parameter wiring against the profile (static check, no ROS needed)
     find_package(Python3 COMPONENTS Interpreter QUIET)

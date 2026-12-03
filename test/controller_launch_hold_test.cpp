@@ -1,10 +1,14 @@
 // Unit tests of the ground-launch boost with the attitude held (AdvancedHybridController,
-// src/advanced_hybrid_controller.h): the craft leaves a latched rail in the attitude it was
-// mounted in, so while the boost lasts nothing of the guidance is followed, the attitude is held
-// as a whole (the rotation back to the launch attitude, whatever the camera boresight) and the
-// thrust is a fixed thrust-to-weight along the body axis, the same at any launch inclination. The former
-// behaviour (attitude_hold off: pitch toward the target within max_tilt_deg of vertical) is
-// pinned by controller_thrust_test.cpp; here it only has to stay what it was.
+// src/advanced_hybrid_controller.h): the craft sits on a latch in the attitude it was mounted
+// in, so while the latch holds nothing of the guidance is followed, the attitude is held as a
+// whole (the rotation back to the launch attitude, whatever the camera boresight) and the thrust
+// is a fixed thrust-to-weight along the body axis, the same at any launch inclination.
+// The exits by speed and by timeout pinned here are the FALLBACK since 2026-12-03 (no
+// accelerometer reading): the designed exit is the latch release seen in the accelerometer,
+// pinned by controller_launch_release_test.cpp. These tests pass no accelerometer reading, so
+// they are unchanged. The former behaviour (attitude_hold off: pitch toward the target within
+// max_tilt_deg of vertical) is pinned by controller_thrust_test.cpp; here it only has to stay
+// what it was.
 //
 //   g++ -std=c++17 -O1 -I/usr/include/eigen3 test/controller_launch_hold_test.cpp -o /tmp/launch_hold && /tmp/launch_hold
 #include "../src/advanced_hybrid_controller.h"
