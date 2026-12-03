@@ -1166,6 +1166,13 @@ struct LesoParams {
     double eta_atten_lo = 1.0;     // eta-keyed close attenuation window
     double eta_atten_hi = 3.0;
     double atten_floor = 0.4;
+    // Latch launch (launch.attitude_hold), AZIMUTH channel only. The node sets them then; the
+    // defaults reproduce the two azimuth schedules above exactly. A craft that leaves a latch has
+    // the target's lateral motion against it from its first free tick: with the ramp's 15 % start
+    // and the close attenuation's 0.4 floor the cross-track error it opens is worked off late and
+    // fast. AirSim 2026-12-03, latch-only boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights) without.
+    double rail_att_floor_az = 0.15;    // azimuth authority floor in place of the ramp's 0.15 start
+    double rail_atten_floor_az = 0.4;   // azimuth eta-keyed close-attenuation floor (atten_floor otherwise)
     double x2_deadband = 0.015;    // rad/s, deadband (HARNESS; AirSim yaml 0.03)
     double x2_ctrl_tau = 0.02;     // s, EMA on the CONTROL-side lam_dot (HARNESS
                                    // default — terminal agility; AirSim yaml 0.35:
@@ -1440,19 +1447,22 @@ public:
         // stale-vision authority taper
         const double vis_age = t_now - std::max(az_.lastMeasT(), el_.lastMeasT());
         const double att_stale = std::exp(-std::max(vis_age - p_.stale_taper_s, 0.0) / p_.stale_tau);
-        // eta-keyed close attenuation (1 -> atten_floor over [lo, hi])
-        const double att_eta = (eta > p_.eta_atten_lo)
+        // eta-keyed close attenuation (1 -> atten_floor over [lo, hi]); the azimuth channel's
+        // floor is the rail one when the node raised it
+        const double att_eta_az = (eta > p_.eta_atten_lo)
             ? clamp((p_.eta_atten_hi - eta) / std::max(p_.eta_atten_hi - p_.eta_atten_lo, 1e-6),
-                    p_.atten_floor, 1.0)
+                    std::max(p_.atten_floor, railFloor(p_.rail_atten_floor_az, 0.4)), 1.0)
             : 1.0;
         // far-range authority ramp: ETA-keyed (scale-free), EMA-smoothed
         eta_ema_ += clamp(dt / std::max(p_.att_eta_tau, 1e-3), 0.0, 1.0) * (eta - eta_ema_);
         const double att_far = 0.15 + 0.85 * clamp(eta_ema_ / std::max(p_.att_eta_on, 1e-6), 0.0, 1.0);
-        out.att = att_eta * att_stale * att_far;
+        // azimuth: the ramp floored for a rail launch. out.att is the attenuation APPLIED to a_az.
+        out.att = att_eta_az * att_stale * std::max(att_far, railFloor(p_.rail_att_floor_az, 0.15));
         // the elevation channel (vertical PN) keeps full close-range authority: the
         // eta-keyed attenuation exists to damp the horizontal close-range weave, and
         // cutting the vertical law to 0.4 inside t_go < 1 s is what let the LOS
-        // elevation rate run away in the terminal (2026-11-25)
+        // elevation rate run away in the terminal (2026-11-25). Neither rail floor touches it:
+        // its own ramp is what the cascade hands over to at quarantine_s.
         const double att_el = att_stale * att_far;
 
         // control-side lam_dot: EMA-smoothed + deadbanded inside channelCmd
@@ -1515,6 +1525,13 @@ private:
         while (dev > M_PI) dev -= 2.0 * M_PI;
         while (dev < -M_PI) dev += 2.0 * M_PI;
         return std::abs(dev) > thr ? med : newest;
+    }
+
+    // A rail floor is an attenuation: [0, 1]; anything else (non-finite included) is the
+    // former schedule's value.
+    static double railFloor(double v, double former)
+    {
+        return std::isfinite(v) ? clamp(v, 0.0, 1.0) : former;
     }
 
     static LesoChannelConfig channelCfg(const LesoParams& p) {
