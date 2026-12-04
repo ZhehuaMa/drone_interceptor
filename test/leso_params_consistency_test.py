@@ -21,13 +21,6 @@ NODE_CPP = ROOT / "src" / "interceptor_node_relative_imm_ukf.cpp"
 LESO_H = ROOT / "src" / "leso_guidance.h"
 YAML = ROOT / "config" / "relative_imm_ukf_params.yaml"
 
-# Node-selected parameters, the one deliberate exception to rule 1: the declared default is the
-# value for a held-attitude ("rail") launch, which the node copies into the LesoParams member only
-# when launch.attitude_hold is true; the member's own default is the former schedule's value,
-# which runs otherwise. So the two are meant to differ (checked by
-# test_rail_floors_are_selected_by_the_node_only): member -> the former value.
-RAIL_SELECTED = {"rail_att_floor_az": 0.15, "rail_atten_floor_az": 0.4}
-
 # type may nest angle brackets (std::vector<double>)
 DECLARE = re.compile(r'declare_parameter<((?:[^<>]|<[^<>]*>)*)>\s*\(\s*"([^"]+)"\s*,\s*(.*?)\)\s*;', re.S)
 # struct member with a numeric / boolean default: "double name = value;" / "bool name = value;"
@@ -75,7 +68,7 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         checked = 0
         for member, value in defaults.items():
             name = f"leso.{member}"
-            if name not in decl or member in RAIL_SELECTED:
+            if name not in decl:
                 continue
             want, got = as_number(value), as_number(decl[name][1])
             if want is None or got is None:
@@ -102,38 +95,57 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         unread = sorted(name for name in declared() if name not in read)
         self.assertEqual(unread, [], f"declared but never read back: {unread}")
 
-    def test_rail_floors_are_selected_by_the_node_only(self):
-        """The two rail floors: former value in the struct, rail value declared, copied under
-        launch.attitude_hold only, validated, and applied to the azimuth channel alone."""
-        decl, defaults = declared(), struct_defaults()
+    def test_ground_launch_settings(self):
+        """The ground-launch lateral settings (2026-12-04): two observer floors that the stack
+        applies only when it is reset for a mission that began with a ground launch, and the
+        legacy quarantine law the controller gates the same way. The gate reaches the stack
+        through LesoStack::reset's second argument - the landed-state verdict, taken before the
+        reset in the node's mission-launch callback - so nothing reset later can drop it."""
+        decl = declared()
         node = NODE_CPP.read_text()
         stack = LESO_H.read_text()
-        for member, former in RAIL_SELECTED.items():
+        for member in ("ground_launch_att_floor_az", "ground_launch_atten_floor_az"):
             name = f"leso.{member}"
             self.assertIn(name, decl, f"{name} is no longer declared")
-            self.assertEqual(as_number(defaults[member]), former,
-                             f"{name}: the LesoParams default must stay the former schedule's {former:g}")
             default = as_number(decl[name][1])
             self.assertIsNotNone(default, f"{name}: the declared default must be a number")
             self.assertTrue(0.0 <= default <= 1.0, f"{name}: an attenuation must be in [0, 1]")
-            self.assertNotEqual(default, former, f"{name}: the rail default is what the change is about")
-        # copied into the stack under launch.attitude_hold only (one guarded block, both members)
-        guarded = re.search(r'if \(launch_attitude_hold_\) \{\s*'
-                           r'p\.rail_att_floor_az = (\w+);\s*'
-                           r'p\.rail_atten_floor_az = (\w+);\s*\}', node)
-        self.assertIsNotNone(guarded, "the rail floors must be copied into LesoParams inside "
-                                      "'if (launch_attitude_hold_) { ... }' and nowhere else")
-        for member in RAIL_SELECTED:
-            self.assertEqual(len(re.findall(rf'p\.{member}\s*=', node)), 1,
-                             f"p.{member} must have exactly one assignment in the node")
-            self.assertIn(f'this->get_parameter("leso.{member}")', node)
-        self.assertIn("leso.rail_att_floor_az and leso.rail_atten_floor_az must be finite and in [0, 1]", node,
-                      "the rail floors must be validated before they reach the stack")
-        # azimuth channel only: the elevation channel's attenuation stays att_stale * att_far
-        self.assertRegex(stack, r'out\.att = att_eta_az \* att_stale \* std::max\(att_far, railFloor\(p_\.rail_att_floor_az, 0\.15\)\);')
-        self.assertRegex(stack, r'std::max\(p_\.atten_floor, railFloor\(p_\.rail_atten_floor_az, 0\.4\)\)')
+            self.assertIn(f'this->get_parameter("{name}")', node)
+        self.assertIn("controller.ground_launch_pn", decl)
+        self.assertIn("controller_->set_ground_launch_pn(", node)
+        self.assertIn("leso.ground_launch_att_floor_az and leso.ground_launch_atten_floor_az must be finite and in [0, 1]",
+                      node, "the floors must be validated before they reach the stack")
+        # azimuth channel only, and only for a ground launch: both floors sit behind the flag the reset took
+        self.assertRegex(stack, r'const double floor_far = ground_launch_ \? floorClamp\(p_\.ground_launch_att_floor_az, 0\.15\) : 0\.15;')
+        self.assertRegex(stack, r'const double floor_close = ground_launch_ \? floorClamp\(p_\.ground_launch_atten_floor_az, 0\.4\) : 0\.4;')
+        self.assertEqual(len(re.findall(r"p_\.ground_launch_(?:att|atten)_floor_az", stack)), 2,
+                         "the floors must be read in exactly those two gated lines")
         self.assertEqual(stack.count("const double att_el = att_stale * att_far;"), 1,
-                         "the elevation channel must not see the rail floors")
+                         "the elevation channel must not see the ground-launch floors")
+        self.assertIn("ground_launch_ = ground_launch;", stack)
+        # the gate: one reset call, carrying the verdict; the boost is armed on the same verdict
+        self.assertEqual(re.findall(r'leso_\.reset\([^;]*\);', node),
+                         ["leso_.reset(this->get_clock()->now().seconds(), ground_launch);"])
+        self.assertRegex(node, r'if \(ground_launch\) \{\s*controller_->begin_ground_launch\(\);')
+        self.assertLess(node.index("ground_launch = landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND"),
+                        node.index("leso_.reset("), "the landed-state verdict must be taken before the observer reset")
+
+    def test_launch_defaults_equal_profile(self):
+        """launch.*: the node's declared defaults are the profile's values - they are what runs when
+        a profile omits a key (the bench profile sets only enable)."""
+        decl = declared()
+        doc = yaml.safe_load(YAML.read_text())
+        launch = doc["interceptor_node_relative_imm_ukf"]["ros__parameters"]["launch"]
+        for key, value in launch.items():
+            name = f"launch.{key}"
+            self.assertIn(name, decl, f"{name} is in the profile but not declared")
+            text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+            want, got = as_number(text), as_number(decl[name][1])
+            self.assertIsNotNone(got, f"{name}: the declared default must be a plain number")
+            self.assertAlmostEqual(got, want, places=9, msg=f"{name}: declared default {got:g} != profile {want:g}")
+        self.assertGreaterEqual(len(launch), 5, "the launch block lost its parameters")
+        self.assertEqual(sorted(k for k in decl if k.startswith("launch.")), sorted(f"launch.{k}" for k in launch),
+                         "every declared launch.* parameter is in the profile and vice versa")
 
     def test_leso_defaults_are_consistent_numbers(self):
         """The struct's own invariants (parse the file, so a typo cannot slip through)."""

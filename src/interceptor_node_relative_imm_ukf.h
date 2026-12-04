@@ -396,19 +396,15 @@ private:
     // Latest landed state from the bridge (guarded by odom_mtx_); stale/unknown = airborne.
     uint8_t landed_state_ = mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED;
     double landed_state_t_ = -1.0;
-    // Ground-launch boost configuration (launch.* params; controller enforces the profile).
+    // Ground-launch boost configuration (launch.* params; the profile's values).
     bool   launch_enable_ = true;
-    bool   launch_attitude_hold_ = true;
-    double launch_thrust_g_ = 2.5;
-    double launch_exit_speed_ = 3.0;
-    double launch_min_duration_ = 0.0;
-    double launch_max_duration_ = 3.0;
-    double launch_accel_ = 8.0;
-    double launch_max_tilt_deg_ = 35.0;
-    double launch_release_accel_ = 2.0;    // m/s^2, body-axis acceleration that says the latch has let go (0: not detected)
+    double launch_thrust_g_ = 4.0;
+    double launch_release_accel_ = 2.0;      // m/s^2, body-axis acceleration that says the craft is free (0: not detected)
     double launch_release_debounce_ = 0.02;  // s, it must stay above that for this long
+    double launch_exit_speed_ = 5.0;         // m/s, fallback exit: climb rate or speed along the launch axis
+    double launch_max_duration_ = 2.0;       // s, safety timeout
     bool   launch_stall_warned_ = false;   // the "launch boost timed out" warning went out for this launch
-    bool   launch_boost_armed_ = false;    // this mission armed the held boost: its end is logged once, even if it ends inside its first tick
+    bool   launch_boost_armed_ = false;    // this mission armed the boost: its end is logged once, even if it ends inside its first tick
     bool   launch_end_logged_ = false;
     // Collision detection (AirSim/real HW only): a gyro spike vs the
     // last commanded body rate signals physical contact -> intercept success -> COMPLETED. Gated on
@@ -446,10 +442,6 @@ private:
     double frozen_rate_z_ = 0.0;
 
     double ctrl_coeff_ = 1.0;
-    // Launcher hand-over: body-rate commands are held at zero for launch_rate_delay_s_ after
-    // mission start and then ramped in over launch_rate_ramp_s_ (both 0 = off).
-    double launch_rate_delay_s_ = 0.0;
-    double launch_rate_ramp_s_ = 0.0;
     double g_ = 9.81;              // gravity (from physics.g config)
     Eigen::Vector3d last_cmd_ = Eigen::Vector3d::Zero();
 };

@@ -1,16 +1,22 @@
-// Unit tests of the guidance handover after a ground-launch boost (AdvancedHybridController,
+// Unit tests of the ground-launch branches of the guidance (AdvancedHybridController,
 // src/advanced_hybrid_controller.h; observer stack src/leso_guidance.h).
 //
-// Part 1 pins the DEFAULT path (launch.attitude_hold false: the AirSim acceptance scenario, whose
-// launch timing is frozen) and the observer stack bit-for-bit against a table recorded from the
-// commit before the rail-exit change (test/rail_exit_golden.h): every rail-only branch must leave
-// it untouched. Two deterministic 4 s engagements drive compute_control through the former boost,
-// the observer quarantine, the legacy lateral law, the cascaded vertical law, the elevation PN and
-// the terminal caps; a third drives LesoStack through its quarantine and authority ramp.
+// Part 1 pins, bit-for-bit against a table recorded from the source before the held-only boost
+// refactor (test/rail_exit_golden.h; commit 948629b), everything the ground-launch branches must
+// leave untouched: an engagement with no boost armed (an airborne handover), the boost without an
+// accelerometer reading (its speed fallback ends it; the legacy lateral law, since the engagement
+// never sets the backend flag), and the observer stack reset without a ground launch. Two
+// deterministic 4 s engagements drive compute_control through the boost, the observer quarantine,
+// the legacy lateral law, the cascaded vertical law, the elevation PN and the terminal caps; a
+// third drives LesoStack through its quarantine and authority ramp.
 //
-// Part 2 covers the held-attitude ("rail") launch.
+// Part 2 covers the ground-launch-only guidance: the legacy lateral law's form during the
+// observer's launch quarantine, and the observer's two azimuth floors.
 //
+// Build and run (one line; no -march=native / -mfma / -ffast-math - FMA contraction changes the hash):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -I/usr/include/eigen3 test/controller_rail_exit_test.cpp -o /tmp/rail_exit && /tmp/rail_exit
+// Record mode re-baselines the table against the source it is built with - only with a deliberate reason:
+//   g++ -std=c++17 -O2 -I/usr/include/eigen3 -DRAIL_EXIT_HEAD_GOLDEN test/controller_rail_exit_test.cpp -o /tmp/rail_exit_head && /tmp/rail_exit_head --record > test/rail_exit_golden.h
 #include "../src/advanced_hybrid_controller.h"
 #include "../src/leso_guidance.h"
 
@@ -112,10 +118,10 @@ namespace
     // A deterministic engagement shaped like the recorded ones: the target ahead (+y), 44 m up,
     // closing from 58 m to 1.5 m; the craft nose-down (thrust axis tilted `tilt` toward the
     // target), gathering speed to 18 m/s; the observer stack silent for the first 2.5 s (the
-    // launch quarantine), then the elevation PN owning the vertical channel. `rail` selects the
-    // attitude history of the held boost (held until the craft flies, then pitched up) against
-    // the former boost's (pitched back from the first tick).
-    Inputs engagement(int k, bool rail)
+    // launch quarantine), then the elevation PN owning the vertical channel. The attitude is the
+    // launch one: held until the craft flies, then pitched up (run_engagement arms the boost or
+    // not on the same inputs).
+    Inputs engagement(int k)
     {
         const double t = k * kDt;
         const double s = k / double(kTicks - 1);
@@ -127,7 +133,7 @@ namespace
         in.v_est = Eigen::Vector3d(0.1 * std::sin(0.2 * k), -16.0 * s, -0.5 * s);
         const double v_fwd = 18.0 * std::min(1.0, t / 1.8) + 0.3 * std::sin(0.17 * k);
         const double v_side = 1.5 * std::sin(0.05 * k) * (1.0 - s);
-        const double v_up = (rail ? 15.0 : 19.0) * std::min(1.0, t / 1.7) * (1.0 - 0.9 * s)
+        const double v_up = 15.0 * std::min(1.0, t / 1.7) * (1.0 - 0.9 * s)
                          + 0.2 * std::sin(0.13 * k);
         in.v_own = Eigen::Vector3d(v_side, v_fwd, v_up);
         in.v_z = v_up;
@@ -140,9 +146,7 @@ namespace
         in.bbox = 19.0 + 260.0 * std::pow(s, 2.2) + 0.5 * std::sin(0.9 * k);
         in.los_rate = 0.05 * std::sin(0.09 * k) + 0.02 * std::sin(0.5 * k);
         in.a_own = Eigen::Vector3d(0.5 * std::sin(0.3 * k), 3.0 * std::cos(0.2 * k), 8.0 * (1.0 - s));
-        const double tilt_deg = rail
-            ? ((t < 0.8) ? 42.8 : std::min(42.8, std::max(20.0, 42.8 - 36.0 * (t - 0.8))))
-            : std::max(10.0, 42.8 - 66.0 * t);
+        const double tilt_deg = (t < 0.8) ? 42.8 : std::min(42.8, std::max(20.0, 42.8 - 36.0 * (t - 0.8)));
         const double bank = (k > 250) ? 0.15 * std::sin(0.04 * k) : 0.0;
         const Eigen::Matrix3d ry = Eigen::AngleAxisd(tilt_deg * kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix();
         const Eigen::Matrix3d rx = Eigen::AngleAxisd(bank, Eigen::Vector3d::UnitX()).toRotationMatrix();
@@ -161,18 +165,20 @@ namespace
 
     constexpr int kEngagementValues = 10;   // thrust, 3 rates, 5 debug figures, speed along the launch axis
 
-    std::vector<double> run_engagement(bool rail)
+    // `launch`: the ground-launch boost armed (thrust_g 4, fallback exit 5 m/s, timeout 2 s; no
+    // accelerometer reading, so the speed fallback ends it). Otherwise nothing is armed: an
+    // airborne handover on the same inputs.
+    std::vector<double> run_engagement(bool launch)
     {
         AdvancedHybridController c = flight_controller();
-        if (rail)
-            c.set_launch_boost(8.0, 5.0, 2.0, 35.0, true, 4.0, 0.0);
-        else
-            c.set_launch_boost(8.0, 3.0, 3.0, 35.0);
-        c.begin_ground_launch();
+        if (launch) {
+            c.set_launch_boost(4.0, 5.0, 2.0);
+            c.begin_ground_launch();
+        }
         std::vector<double> values;
         values.reserve(kTicks * kEngagementValues);
         for (int k = 0; k < kTicks; ++k) {
-            const Inputs in = engagement(k, rail);
+            const Inputs in = engagement(k);
             const std::vector<double> ctrl = c.compute_control(
                 in.R, in.az_bore, in.los_az_err, in.r_est, in.v_est, in.los_el, k * kDt,
                 in.v_fwd_body, in.bbox, in.v_z, 0.0, in.los_rate, in.a_own, in.boresight_el,
@@ -214,14 +220,19 @@ namespace
         p.x2_ctrl_tau = 0.08;
         p.x2_deadband = 0.004;
         p.sft_enable = false;
+        // the ground-launch floors at the schedules they replace: a stack that is never reset for
+        // a ground launch (the reset's flag is what applies them)
+        p.ground_launch_att_floor_az = 0.15;
+        p.ground_launch_atten_floor_az = 0.4;
         return p;
     }
 
-    std::vector<double> run_leso(const leso::LesoParams& p, double growth = 0.010)
+    // `ground_launch`: the stack is reset for a mission that began with a ground launch.
+    std::vector<double> run_leso(const leso::LesoParams& p, double growth = 0.010, bool ground_launch = false)
     {
         leso::LesoStack stack(p);
         const double t0 = 100.0;
-        stack.reset(t0);
+        stack.reset(t0, ground_launch);
         std::vector<double> values;
         values.reserve(kLesoSteps * kLesoValues);
         for (int i = 0; i < kLesoSteps; ++i) {
@@ -290,7 +301,7 @@ namespace
     {
         require(values.size() == g.count, std::string(g.name) + ": value count differs from the golden table");
         require(fnv1a(values) == g.hash,
-                std::string(g.name) + ": differs from the commit before the rail-exit change");
+                std::string(g.name) + ": differs from commit 948629b, the source before the held-only boost refactor");
         for (int i = 0; i < g.rows; ++i) {
             for (int j = 0; j < g.per_row; ++j) {
                 const double a = values[static_cast<size_t>(g.ticks[i]) * g.per_row + j];
@@ -303,7 +314,8 @@ namespace
 }
 
 #ifndef RAIL_EXIT_HEAD_GOLDEN
-// Part 2: the held-attitude ("rail") launch.
+// Part 2: the ground-launch-only guidance ("rail" in the file's name: the launcher was modelled
+// as a rail when the golden table was first recorded).
 namespace
 {
     const double t_last = 49 * kDt;    // the last tick lateral_command() reads (ten ticks from 40)
@@ -313,12 +325,12 @@ namespace
         return std::abs(a - b) <= tol * std::max(1.0, std::abs(a) + std::abs(b));
     }
 
-    // A rail engagement tick: the craft is off the rail, flying at `speed` along the launch
-    // azimuth (+y) with 8 m/s of climb; the target `range` ahead, 44 m up; the observer is still
-    // in its launch quarantine (LESO inactive, backend flag set, navigation constant 5).
-    Inputs rail_tick(int k, double speed, double range, double los_rate)
+    // A ground-launch engagement tick: the craft is off the launcher, flying at `speed` along the
+    // launch azimuth (+y) with 8 m/s of climb; the target `range` ahead, 44 m up; the observer is
+    // still in its launch quarantine (LESO inactive, backend flag set, navigation constant 5).
+    Inputs launch_tick(int k, double speed, double range, double los_rate)
     {
-        Inputs in = engagement(k, true);
+        Inputs in = engagement(k);
         in.R = Eigen::AngleAxisd(42.8 * kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix();
         in.r_est = Eigen::Vector3d(0.0, range, 44.0);
         in.v_est = Eigen::Vector3d(0.0, -speed, 0.0);
@@ -338,10 +350,12 @@ namespace
         return in;
     }
 
-    AdvancedHybridController rail_controller(bool attitude_hold)
+    // A controller whose mission began with a ground launch (the boost armed: thrust_g 4, fallback
+    // exit 5 m/s; no accelerometer reading).
+    AdvancedHybridController launch_controller()
     {
         AdvancedHybridController c = flight_controller();
-        c.set_launch_boost(8.0, 5.0, 2.0, 35.0, attitude_hold, 4.0, 0.0);
+        c.set_launch_boost(4.0, 5.0, 2.0);
         c.begin_ground_launch();
         return c;
     }
@@ -372,26 +386,34 @@ namespace
         return (r > 15.0) ? 3.5 - 1.5 * std::min(1.0, std::max(0.0, (r - 15.0) / 35.0)) : 3.5;
     }
 
-    void rail_launch_tests()
+    void ground_launch_tests()
     {
-        // ---- 1. the gate latches on a held boost only --------------------------------
+        // ---- 1. the gate latches on a ground launch only --------------------------------
         {
-            AdvancedHybridController held = rail_controller(true);
-            AdvancedHybridController former = rail_controller(false);
-            require(held.launch_held(), "a held-attitude boost must latch the rail gate");
-            require(!former.launch_held(), "the former boost must not latch the rail gate");
-            const Inputs in = rail_tick(40, 10.0, 60.0, 0.0);
-            held.compute_control(in.R, in.az_bore, in.los_az_err, in.r_est, in.v_est, in.los_el, 0.4,
-                                in.v_fwd_body, in.bbox, in.v_z, 0.0, in.los_rate, in.a_own, in.boresight_el,
-                                false, false, in.leso, in.v_own);
-            require(held.launch_held(), "the rail gate must outlive the boost (it covers the quarantine after it)");
-            held.reset_dynamic_state();
-            require(!held.launch_held(), "the rail gate must clear with the other launch state");
+            AdvancedHybridController launched = launch_controller();
+            require(launched.ground_launch(), "a ground launch latches the gate");
+            const Inputs in = launch_tick(40, 10.0, 60.0, 0.0);
+            launched.compute_control(in.R, in.az_bore, in.los_az_err, in.r_est, in.v_est, in.los_el, 0.4,
+                                     in.v_fwd_body, in.bbox, in.v_z, 0.0, in.los_rate, in.a_own, in.boresight_el,
+                                     false, false, in.leso, in.v_own);
+            require(launched.ground_launch(), "the gate must outlive the boost (it covers the quarantine after it)");
+            launched.reset_dynamic_state();
+            require(!launched.ground_launch(), "the gate must clear with the other launch state");
             AdvancedHybridController airborne = flight_controller();
             airborne.compute_control(in.R, in.az_bore, in.los_az_err, in.r_est, in.v_est, in.los_el, 0.0,
-                                    in.v_fwd_body, in.bbox, 8.0, 0.0, in.los_rate, in.a_own, in.boresight_el,
-                                    false, false, in.leso, in.v_own);
-            require(!airborne.launch_held(), "a mission that never began a ground launch has no rail gate");
+                                     in.v_fwd_body, in.bbox, 8.0, 0.0, in.los_rate, in.a_own, in.boresight_el,
+                                     false, false, in.leso, in.v_own);
+            require(!airborne.ground_launch(), "a mission that never began a ground launch has no gate");
+            AdvancedHybridController configured = flight_controller();
+            configured.set_launch_boost(4.0, 5.0, 2.0);
+            require(!configured.ground_launch(), "configuring the boost does not latch the gate: begin_ground_launch does");
+            // ...so an airborne mission keeps the former quarantine law even with the LESO backend
+            // and a finite ownship speed: everything the gate needs but the ground launch
+            const double legacy = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(40 * kDt + 9 * kDt);
+            require(near(lateral_command(airborne, launch_tick(40, 16.0, 60.0, 0.05)), legacy),
+                    "an airborne mission runs the former quarantine law with the backend and a speed given");
+            require(near(lateral_command(configured, launch_tick(40, 16.0, 60.0, 0.05)), legacy),
+                    "...and so does one whose boost is configured but was never armed");
         }
 
         // ---- 2. during the quarantine the legacy law uses the observer's N and the craft's own speed ----
@@ -399,16 +421,16 @@ namespace
             for (double speed : {2.0, 7.0, 12.0, 16.0, 20.0}) {
                 for (double range : {60.0, 40.0, 20.0}) {
                     for (double los_rate : {0.03, 0.05, 0.09}) {
-                        AdvancedHybridController c = rail_controller(true);
-                        const Inputs in = rail_tick(40, speed, range, los_rate);
+                        AdvancedHybridController c = launch_controller();
+                        const Inputs in = launch_tick(40, speed, range, los_rate);
                         const double a_rail = lateral_command(c, in);
                         const double v_pn = std::min(60.0, std::max(12.0, speed));
                         const double expected = 5.0 * v_pn * los_rate + dither(t_last);
                         require(near(a_rail, expected),
-                                "rail quarantine: lateral command must be N x closing speed x LOS rate (+ dither)");
+                                "ground-launch quarantine: lateral command must be N x closing speed x LOS rate (+ dither)");
                         Inputs legacy = in;
                         legacy.leso.backend = false;
-                        AdvancedHybridController c2 = rail_controller(true);
+                        AdvancedHybridController c2 = launch_controller();
                         const double a_legacy = lateral_command(c2, legacy);
                         require(near(a_legacy, legacy_n_eff(range) * 12.0 * los_rate + dither(t_last)),
                                 "without the backend flag the former law must be unchanged");
@@ -418,54 +440,79 @@ namespace
             }
             // the floors: v_pn never below v_pn_ref nor above v_des
             {
-                AdvancedHybridController c = rail_controller(true);
-                Inputs in = rail_tick(40, 2.0, 60.0, 0.05);
+                AdvancedHybridController c = launch_controller();
+                Inputs in = launch_tick(40, 2.0, 60.0, 0.05);
                 require(near(lateral_command(c, in), 5.0 * 12.0 * 0.05 + dither(t_last)),
                         "the PN speed is floored at v_pn_ref");
+                // ...the craft's closing speed ALONG the LOS (a side component does not count),
+                // and never above v_des (60 here)
+                AdvancedHybridController side = launch_controller();
+                Inputs oblique = launch_tick(40, 16.0, 60.0, 0.05);
+                oblique.v_own = Eigen::Vector3d(12.0, 16.0, 8.0);
+                require(near(lateral_command(side, oblique), 5.0 * 16.0 * 0.05 + dither(t_last)),
+                        "the PN speed is the closing speed along the LOS, not the horizontal speed");
+                AdvancedHybridController capped = launch_controller();
+                require(near(lateral_command(capped, launch_tick(40, 70.0, 60.0, 0.05)), 5.0 * 60.0 * 0.05 + dither(t_last)),
+                        "the PN speed is capped at v_des");
             }
         }
 
-        // ---- 3. the gate needs the held boost, the backend and a finite ownship speed ----
+        // ---- 3. the gate needs a ground launch, the backend and a finite ownship speed ----
         {
-            const Inputs in = rail_tick(40, 16.0, 60.0, 0.05);
+            const Inputs in = launch_tick(40, 16.0, 60.0, 0.05);
             const double legacy_value = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(t_last);
-            AdvancedHybridController former = rail_controller(false);
-            require(near(lateral_command(former, in), legacy_value),
-                    "the former boost keeps the former law even with the backend and a speed given");
-            AdvancedHybridController held = rail_controller(true);
+            AdvancedHybridController held = launch_controller();
             Inputs no_backend = in;
             no_backend.leso.backend = false;
             require(near(lateral_command(held, no_backend), legacy_value),
                     "without the LESO backend (observer never takes over) the former law stays");
             // the node's switch restores the former law on the same controller
-            AdvancedHybridController switched = rail_controller(true);
-            switched.set_rail_quarantine_pn(false);
+            AdvancedHybridController switched = launch_controller();
+            switched.set_ground_launch_pn(false);
             require(near(lateral_command(switched, in), legacy_value),
-                    "controller.rail_quarantine_pn off must restore the former law");
-            switched.set_rail_quarantine_pn(true);
+                    "controller.ground_launch_pn off must restore the former law");
+            switched.set_ground_launch_pn(true);
             require(near(lateral_command(switched, in), 5.0 * 16.0 * 0.05 + dither(t_last)),
-                    "controller.rail_quarantine_pn on engages the rail law again");
+                    "controller.ground_launch_pn on engages the ground-launch law again");
             // a non-finite ownship speed cannot reach the gate: compare past the boost's timeout
             const double legacy_late = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(259 * kDt);
-            AdvancedHybridController c_nan = rail_controller(true);
+            AdvancedHybridController c_nan = launch_controller();
             Inputs nan_speed = in;
             nan_speed.v_own = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 16.0, 8.0);
             require(near(lateral_command(c_nan, nan_speed, 250), legacy_late),
                     "a non-finite ownship speed must leave the former law in place");
-            AdvancedHybridController c_ok = rail_controller(true);
+            AdvancedHybridController c_ok = launch_controller();
             require(near(lateral_command(c_ok, in, 250), 5.0 * 16.0 * 0.05 + dither(259 * kDt)),
-                    "a finite ownship speed engages the rail law past the timeout exit too");
+                    "a finite ownship speed engages the ground-launch law past the boost's end too");
         }
 
-        // ---- 4. observer stack: the two floors act on the azimuth channel only -------------
+        // ---- 4. observer stack: for a ground launch the two floors act on the azimuth channel only ------
         {
             const leso::LesoParams base = flight_leso();
             const std::vector<double> defaults = run_leso(base);
+            // the flag alone (the floors at the schedules they replace) and the floors alone (no
+            // flag) are both the former stack, bit for bit
+            require(run_leso(base, 0.010, true) == defaults,
+                    "the ground-launch flag changes nothing while the floors are the former schedules' values");
+            leso::LesoParams unfloored = base;
+            unfloored.ground_launch_att_floor_az = 1.0;
+            unfloored.ground_launch_atten_floor_az = 0.7;
+            require(run_leso(unfloored) == defaults, "the floors change nothing without the ground-launch flag");
+            for (double growth : {0.045, 0.090})   // fast closures: where the close floor would bind
+                require(run_leso(unfloored, growth) == run_leso(base, growth),
+                        "the floors change nothing without the ground-launch flag, on a fast closure too");
+            {
+                leso::LesoStack st(base);
+                st.reset(1.0, true);
+                require(st.groundLaunch(), "reset(t, true) tells the stack the mission began with a ground launch");
+                st.reset(2.0);
+                require(!st.groundLaunch(), "the next reset (an airborne mission) clears it");
+            }
             // far-range authority floor 1.0: a_az is scaled by the former attenuation's eta/stale
             // part only, a_el is untouched
             leso::LesoParams floor = base;
-            floor.rail_att_floor_az = 1.0;
-            const std::vector<double> floored = run_leso(floor);
+            floor.ground_launch_att_floor_az = 1.0;
+            const std::vector<double> floored = run_leso(floor, 0.010, true);
             require(floored.size() == defaults.size(), "the floor must not change the stack's output count");
             // row: valid, a_az, a_el, att, lam_az, lam_el, x2_az_f, x2_el_f, eta, eta_ema, b0, eta_meas
             constexpr int kAAz = 1, kAEl = 2, kAtt = 3, kEta = 8, kEtaEma = 9;
@@ -480,7 +527,7 @@ namespace
                 const double eta_part = (defaults[i + kEta] > 1.0)
                     ? std::min(1.0, std::max(0.4, (3.0 - defaults[i + kEta]) / 2.0)) : 1.0;
                 require(near(att0, eta_part * far), "default azimuth attenuation: eta part x far-range ramp");
-                require(near(att1, eta_part), "rail floor 1.0: azimuth attenuation is the eta part alone");
+                require(near(att1, eta_part), "ground-launch floor 1.0: azimuth attenuation is the eta part alone");
                 require(near(floored[i + kAAz] * att0, defaults[i + kAAz] * att1, 1e-9),
                         "a_az must scale with the applied attenuation and nothing else");
                 for (int j : {kAEl, 4, 5, 6, 7, kEta, kEtaEma, 10, 11})   // a_el, angles, x2 filters, eta, b0, eta_meas
@@ -493,8 +540,8 @@ namespace
             for (double growth : {0.045, 0.090}) {
                 const std::vector<double> d0 = run_leso(base, growth);
                 leso::LesoParams close = base;
-                close.rail_atten_floor_az = 0.7;
-                const std::vector<double> d1 = run_leso(close, growth);
+                close.ground_launch_atten_floor_az = 0.7;
+                const std::vector<double> d1 = run_leso(close, growth, true);
                 int tapered = 0;
                 for (size_t i = 0; i < d0.size(); i += kLesoValues) {
                     if (d0[i] == 0.0)
@@ -504,7 +551,7 @@ namespace
                     const double e0 = std::min(1.0, std::max(0.4, raw));
                     const double e1 = std::min(1.0, std::max(0.7, raw));
                     require(near(d0[i + kAtt], e0 * far), "default: eta-keyed attenuation floored at atten_floor");
-                    require(near(d1[i + kAtt], e1 * far), "rail: eta-keyed attenuation floored at the rail floor");
+                    require(near(d1[i + kAtt], e1 * far), "ground launch: eta-keyed attenuation floored at the ground-launch floor");
                     require(d1[i + kAEl] == d0[i + kAEl], "the close floor must not touch a_el");
                     if (e1 > e0)
                         ++tapered;
@@ -514,31 +561,52 @@ namespace
             }
             // both floors at their former values are the former schedules (bit-for-bit)
             leso::LesoParams same = base;
-            same.rail_att_floor_az = 0.15;
-            same.rail_atten_floor_az = 0.4;
-            require(fnv1a(run_leso(same)) == rail_exit_golden::kLesoStack.hash,
-                    "the rail floors at their former values must reproduce the former stack exactly");
-            // out-of-range and non-finite floors fall back to the former schedules' values
+            same.ground_launch_att_floor_az = 0.15;
+            same.ground_launch_atten_floor_az = 0.4;
+            require(fnv1a(run_leso(same, 0.010, true)) == rail_exit_golden::kLesoStack.hash,
+                    "the ground-launch floors at the former schedules' values reproduce the former stack exactly");
+            // odd floors, on a fast closure so the close floor is in play: above 1 is clamped to 1,
+            // a non-finite value keeps the schedule's own floor
             leso::LesoParams bad = base;
-            bad.rail_att_floor_az = std::numeric_limits<double>::quiet_NaN();
-            bad.rail_atten_floor_az = 7.0;
-            const std::vector<double> b = run_leso(bad);
-            require(b == defaults, "a non-finite or > 1 rail floor is clamped to a legal attenuation");
+            bad.ground_launch_att_floor_az = std::numeric_limits<double>::quiet_NaN();
+            bad.ground_launch_atten_floor_az = 7.0;
+            leso::LesoParams bad_ref = base;
+            bad_ref.ground_launch_att_floor_az = 0.15;      // the far schedule's own floor
+            bad_ref.ground_launch_atten_floor_az = 1.0;     // 7.0, clamped
+            require(run_leso(bad, 0.045, true) == run_leso(bad_ref, 0.045, true),
+                    "a non-finite ground-launch floor keeps the schedule's own value, one above 1 is clamped to 1");
             leso::LesoParams over = base;
-            over.rail_att_floor_az = 1.5;
-            over.rail_atten_floor_az = 1.5;
-            const std::vector<double> o = run_leso(over);
-            const std::vector<double> one = run_leso(floor);
-            require(o == one, "a rail floor above 1 is clamped to 1");
+            over.ground_launch_att_floor_az = 1.5;
+            over.ground_launch_atten_floor_az = 1.5;
+            leso::LesoParams one_ref = base;
+            one_ref.ground_launch_att_floor_az = 1.0;
+            one_ref.ground_launch_atten_floor_az = 1.0;
+            require(run_leso(over, 0.045, true) == run_leso(one_ref, 0.045, true),
+                    "a ground-launch floor above 1 is clamped to 1 (both floors)");
+            // the close floor never lowers the attenuation below atten_floor
+            leso::LesoParams high = base;
+            high.atten_floor = 0.9;
+            high.ground_launch_atten_floor_az = 0.7;
+            leso::LesoParams high_ref = base;
+            high_ref.atten_floor = 0.9;
+            require(run_leso(high, 0.090, true) == run_leso(high_ref, 0.090, true),
+                    "a ground-launch close floor below atten_floor changes nothing");
+            // re-configuring the stack must not drop the running mission's flag
+            {
+                leso::LesoStack st(base);
+                st.reset(1.0, true);
+                st.setParams(base);
+                require(st.groundLaunch(), "setParams must not drop the ground-launch flag of the running mission");
+            }
         }
 
         // ---- 5. the diagnostics the flights are read with -------------------------------------
         {
-            AdvancedHybridController c = rail_controller(true);
-            const Inputs in = rail_tick(40, 10.0, 60.0, 0.05);
+            AdvancedHybridController c = launch_controller();
+            const Inputs in = launch_tick(40, 10.0, 60.0, 0.05);
             lateral_command(c, in);
             require(c.last_debug_.a_z_final == c.last_debug_.a_z, "past the boost the vertical command is the guidance's");
-            AdvancedHybridController boosting = rail_controller(true);
+            AdvancedHybridController boosting = launch_controller();
             Inputs slow = in;
             slow.v_own = Eigen::Vector3d(0.0, 0.0, 0.0);          // still on the rail: the boost runs
             slow.v_z = 0.0;
@@ -561,21 +629,27 @@ int main(int argc, char** argv)
 {
     try {
         const bool record = (argc > 1 && std::string(argv[1]) == "--record");
-        const std::vector<double> former = run_engagement(false);
+        const std::vector<double> airborne = run_engagement(false);
         const std::vector<double> held = run_engagement(true);
         const std::vector<double> stack = run_leso(flight_leso());
         if (record) {
-            std::printf("// Generated from the drone_interceptor commit before the rail-exit change by\n"
-                        "//   g++ -std=c++17 -O2 -I/usr/include/eigen3 -DRAIL_EXIT_HEAD_GOLDEN test/controller_rail_exit_test.cpp -o /tmp/rail_exit_head && /tmp/rail_exit_head --record > test/rail_exit_golden.h\n"
-                        "// Do not edit by hand.\n#pragma once\n#include <cstddef>\n#include <cstdint>\n\n"
+            std::printf("// Generated by test/controller_rail_exit_test.cpp in record mode, against the drone_interceptor\n"
+                        "// source it was built with (the committed table: the source before the held-only boost\n"
+                        "// refactor, commit 948629b, through a copy of this harness adapted to that source's API; its\n"
+                        "// held path and observer stack are bit-identical to 0a37aaa, where the held and observer\n"
+                        "// tables were first recorded). Do not edit by hand; do not build the test with\n"
+                        "// -march=native, -mfma or -ffast-math (FMA contraction changes the hash).\n"
+                        "//   kAirborne : an engagement with no boost armed (an airborne handover)\n"
+                        "//   kHeldBoost: the held boost with no accelerometer reading (its speed fallback ends it)\n"
+                        "//   kLesoStack: the observer stack, no ground launch\n#pragma once\n#include <cstddef>\n#include <cstdint>\n\n"
                         "namespace rail_exit_golden\n{\n"
                         "    constexpr int kGoldenRows = 13;\n"
                         "    constexpr int kGoldenValues = 12;\n"
                         "    struct Golden\n    {\n"
-                        "        const char* name;\n        uint64_t hash;\n        size_t count;\n"
-                        "        int per_row;\n        int rows;\n        int ticks[kGoldenRows];\n"
+                        "        const char* name;        uint64_t hash;        size_t count;\n"
+                        "        int per_row;        int rows;        int ticks[kGoldenRows];\n"
                         "        double checkpoint[kGoldenRows][kGoldenValues];\n    };\n\n");
-            emit("kFormerBoost", former, kEngagementValues, kEngagementTicks, 13);
+            emit("kAirborne", airborne, kEngagementValues, kEngagementTicks, 13);
             emit("kHeldBoost", held, kEngagementValues, kEngagementTicks, 13);
             emit("kLesoStack", stack, kLesoValues, kLesoTicks, 12);
             std::printf("}\n");
@@ -583,10 +657,10 @@ int main(int argc, char** argv)
             return 0;
         }
 #ifndef RAIL_EXIT_HEAD_GOLDEN
-        compare(rail_exit_golden::kFormerBoost, former);
+        compare(rail_exit_golden::kAirborne, airborne);
         compare(rail_exit_golden::kHeldBoost, held);
         compare(rail_exit_golden::kLesoStack, stack);
-        rail_launch_tests();
+        ground_launch_tests();
 #endif
         std::printf("controller_rail_exit_test: %d checks passed\n", checks);
         return 0;

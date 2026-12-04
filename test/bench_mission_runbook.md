@@ -56,11 +56,14 @@ ros2 launch drone_interceptor launch_relative_imm_ukf.py
 ```
 
 默认 `use_simulation:=False` + 打包的 `relative_imm_ukf_params.yaml`(1536×960/FOV72°,
-use_gimbal=true,w_guess=1.0,v_des=20)。地面发射 boost 自 2026-12-02 起默认是**保持发射姿态**
-(`launch.attitude_hold: true`,为带锁扣的导轨):助推期间姿态保持、推力恒为 `launch.thrust_g`
-(默认 2.5 g)沿机体轴,直到爬升率或沿发射轴的速度达到 `launch.exit_speed`(台架上不会到,所以持续
-`max_duration` 3 s)。要在台架上复现 11-09/11-12 的旧需求曲线(首指令 3.55 g、朝目标倾),用
-`extra_params:="launch.attitude_hold=false"`;`bench_rig_params.yaml` 则保持了三轴台架剖面(`a_z_limit: 12.0` → 2.22 g)的旧助推行为(`attitude_hold: false`)。
+use_gimbal=true,w_guess=1.0,v_des=20)。地面发射 boost 只有一种(2026-12-04 起):**保持发射姿态**——助推期间姿态保持、推力恒为
+`launch.thrust_g`(主 yaml 4.0 g)沿机体轴,直到加速度计显示载具已脱扣(轴向加速度超过
+`launch.release_accel` 并持续 `release_debounce`)。台架上载具不动,判据不会触发,所以助推持续到
+`max_duration`(2 s),随后节点报一次 `Launch boost timed out …`,附带锁住期间的轴向加速度范围
+(真机定 `release_accel` 要测的正是这个量)。`bench_rig_params.yaml` 里 `launch.enable: false`,
+台架默认不助推;要在台架上跑它用 `extra_params:="launch.enable=true"`(节点参数走 launch 文件的 `extra_params`;`launch.enable:=true` 不是 launch 参数,Jazzy 下会被静默忽略)。无保持的旧助推(2026-12-04 删除,
+`launch.attitude_hold` 参数随之取消)的 11-09/11-12 需求曲线(首指令 3.55 g、朝目标倾)不再能复现;
+`bench_rig_params.yaml` 仍保持三轴台架剖面(`a_z_limit: 12.0` → 2.22 g)。
 
 ## 4. 启动假 bbox 发布器(终端 C)
 
@@ -105,7 +108,7 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/raw_keepalive.py
 |---|---|---|
 | 1 | ARM 开关解锁(AUX1 高) | 桥 `Props spinning (armed): tracker trigger ON`;fake 开始发布,~0.5s 后 tracker_state=2;四电机 motor_idle 慢转(~1800rpm,无桨正常) |
 | 2 | (确认) | 记录器 STATUS offb=0;`ros2 topic get` 不需要——fake 日志 published 计数增长 |
-| 3 | **Trigger 脉冲**(CH10 拨高保持 >0.5s,回中) | 桥 `Tracker Triggered : MISSION` → OFFBOARD 接管 → 拦截器 MISSION:100Hz 集体推力需求(首指令预计 ~5g/满油门量级),云台→MISSION 模式 |
+| 3 | **Trigger 脉冲**(CH10 拨高保持 >0.5s,回中) | 桥 `Tracker Triggered : MISSION` → OFFBOARD 接管 → 拦截器 MISSION:100Hz 集体推力需求(首指令 = `launch.thrust_g`,主 yaml 4.0 g,沿机体轴、体速率 0;仅在 `launch.enable` 为 true 时),云台→MISSION 模式 |
 | 4 | 数据足够(3-5s)后**再打一次脉冲** | `DISMISS` → MISSION 结束、OFFBOARD 退出(电机回怠速) |
 | 5 | ARM 关闭上锁 | 电机停转;桥 `Props stopped (disarmed): tracker trigger OFF`;fake 停止发布 |
 | 6 | 终端 D Ctrl-C | 打印发射画像报告,CSV 落盘 |
@@ -113,9 +116,9 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/raw_keepalive.py
 静态台架特性(预期,非异常):
 - 无推进 → 估计器 a_own≈0 自洽,需求**保持饱和**(AirSim 中 5g→1g 的下降靠机体加速,
   这里不会发生)——首指令≈持续值,直到 DISMISS
-- 地面发射 boost ON_GROUND 检测生效:前 3s(到 exit_speed 或 max_duration)旧行为是 a_z≥8 m/s² 保底
-  (`launch.attitude_hold: false`,台架 yaml 的设置);主 yaml 的默认(保持发射姿态)是推力恒
-  thrust_g(默认 2.5 g)沿机体轴、姿态不动,同样 3 s
+- 地面发射 boost 的 ON_GROUND 检测生效时(`launch.enable: true`):载具不动 → 加速度计看不到脱扣
+  → 助推持续 `max_duration`,期间指令是恒定的 thrust_g(主 yaml 4.0 g)沿机体轴、姿态不动;之后节点
+  告警 `Launch boost timed out`。台架 yaml 默认 `launch.enable: false`,不助推
 - 未标定时:OFFBOARD 仍会接合(0x20 以油门 0 发送),电机停留怠速带
 
 ## 8. 安全要点

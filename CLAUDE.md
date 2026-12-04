@@ -37,7 +37,7 @@ The launch loads `config/relative_imm_ukf_params.yaml`. Note: `use_simulation` d
 
 ## Testing
 
-- `colcon test --packages-select drone_interceptor` runs C++ regression binaries wired in CMake (14 tests): `guidance_limits_test` (axial-speed / terminal-floor / vision-range math), `controller_thrust_test` (gimbal FOV thrust direction and vertical braking), `camera_pose_history_test` (timestamped pose buffer), `controller_launch_hold_test` (the held attitude and thrust of a latch launch, its fallback exits), `controller_launch_release_test` (the latch release from the accelerometer; 27 mutants killed), `controller_rail_exit_test` (bit identity of the default path, the held boost without an accelerometer reading and the observer stack against a table recorded from commit 0a37aaa, plus the latch-launch-only lateral branches), `controller_gimbal_window_test`, `controller_arrival_axial_cap_test`, `controller_leso_el_term_test`, `attitude_increment_inserter_test`, `leso_guidance_test`, `leso_eta_slope_test`, `leso_eta_gate_test`, and the static `leso_params_consistency_test`.
+- `colcon test --packages-select drone_interceptor` runs C++ regression binaries wired in CMake (14 tests): `guidance_limits_test` (axial-speed / terminal-floor / vision-range math), `controller_thrust_test` (gimbal FOV thrust direction and vertical braking), `camera_pose_history_test` (timestamped pose buffer), `controller_launch_hold_test` (the held attitude and thrust of a latch launch, its fallback exits), `controller_launch_release_test` (the latch release from the accelerometer; 27 mutants killed), `controller_rail_exit_test` (bit identity of an airborne engagement, of the boost without an accelerometer reading and of the observer stack against a table recorded from commit 948629b, plus the ground-launch-only guidance branches; 39 mutants of the four controller/stack tests all killed), `controller_gimbal_window_test`, `controller_arrival_axial_cap_test`, `controller_leso_el_term_test`, `attitude_increment_inserter_test`, `leso_guidance_test`, `leso_eta_slope_test`, `leso_eta_gate_test`, and the static `leso_params_consistency_test` (declared defaults = profile values; the ground-launch gate's plumbing).
 - `test/relative_imm_ukf_topics_test.py` — ROS graph regression (topics, params). Run with `python3 -m unittest` in the sourced workspace.
 - Algorithm verification lives in `prototype/`:
   - `prototype/sim_test_relative_imm_ukf.py` — pure-Python mirror of the C++ IMM-UKF + PN/IBVS controller run against simplified quadrotor dynamics + camera model. This is the de-facto test for the estimator/controller.
@@ -61,7 +61,8 @@ camera_pose_history.h                  — timestamped camera orientation ring b
 ```
 
 - **Estimator stack** (`relative_imm_ukf.h`, header-only): 10D relative state `[r(3) v_rel(3) a_t(3) W(1)]` in a gravity-aligned world frame; IMM over 3 motion models (Singer, coordinated turn, rotor — accel-relaxation, no drag), each a UKF with robust Cholesky; monocular pinhole `[u, v, size]` measurements plus linear radar `[r, v_rel]` updates; ego-motion from IMU strapdown preintegration (odometry-free).
-- **Controller** (`advanced_hybrid_controller.h`, header-only): PN + IBVS with FOV keep-in-frame guard, axial jerk limit, terminal speed floor, close-range lateral decay, and a ground-launch boost (armed when the bridge's landed state is ON_GROUND at the mission trigger). Two behaviours: `launch.attitude_hold: true` (a latch, 卡扣) holds the attitude of the mission's first tick as a whole (the rotation back to it, whatever the camera boresight) and fixes the thrust at `launch.thrust_g` of thrust-to-weight along the body axis **until the latch lets go** - read from the accelerometer: body-axis acceleration = specific force along body up - g cos(tilt), zero on the latch, above `launch.release_accel` for `launch.release_debounce` once free - after which the guidance owns everything (`exit_speed` / `min_duration` are the fallback without an accelerometer reading, `max_duration` the timeout); `false` (the AirSim tray, the acceptance profile) pitches toward the target within `launch.max_tilt_deg` of vertical under `launch.accel` of vertical acceleration and is bit-identical to before the change (`controller_rail_exit_test`).
+
+- **Controller** (`advanced_hybrid_controller.h`, header-only): PN + IBVS with FOV keep-in-frame guard, axial jerk limit, terminal speed floor, close-range lateral decay, and a ground-launch boost (armed when the bridge's landed state is ON_GROUND at the mission trigger; the only one since 2026-12-04): the craft sits on the launcher's latch (卡扣) in its mounted attitude; the whole attitude is held and the thrust is `launch.thrust_g` of thrust-to-weight along the body axis **until the accelerometer shows the craft free** - body-axis acceleration = specific force along body up - g cos(tilt), zero while it is held, above `launch.release_accel` for `launch.release_debounce` - after which the guidance owns everything (`exit_speed` is the fallback for a detector that does not fire, `max_duration` the timeout). For such missions three ground-launch-only lateral settings apply (`controller.ground_launch_pn`, `leso.ground_launch_att_floor_az`, `leso.ground_launch_atten_floor_az`); nothing that starts in the air gets them. Untouched paths are bit-identical to commit 948629b (`controller_rail_exit_test`).
 - **Node** (`interceptor_node_relative_imm_ukf.{h,cpp}`): ROS wiring, parameter load/validate, radar relay pairing/handover/re-anchor, mission state machine, capture/brake/coast logic, control timer.
 - **Radar relay** (optional, `radar.enable`, off by default): `/fpv/radar/target` + `/fpv/radar/interceptor` (`nav_msgs/Odometry`, world ENU, `header.stamp` = measurement epoch) are differenced into a relative `[r, v_rel]` linear UKF update, giving mid-course guidance while the target is still outside the camera FOV. On visual acquisition the target width is fixed from `bbox_size * r_radar / focal` and locked, anchoring the monocular terminal range. Producer is `airsim_tracker/radar_relay_node.py`. Full contract in `AGENTS.md`.
 - **Control flow**: vision bbox → relative-state IMM-UKF → guidance (PN mid-course, IBVS/FOV-guarded terminal) → `quadrotor_msgs::ControlCommand` = `collective_thrust` + body rates `[omega_x, omega_y, omega_z]`, published on `/fpv/control_command` at ~50 Hz.
@@ -78,19 +79,16 @@ ROS2 topics (overridable via `topics.*` params): subs `/mavros/imu/data`, `/fpv/
 - **LESO vision correction** happens at the measurement epoch (the bbox arrives ~87 ms after exposure) and is then re-propagated — never innovate against a retrodicted state while correcting the current one.
 - **Gimbal MISSION window**: the pitch-only camera cannot point below nose + 20° (bridge `gimbal.pitch_mission_max` 70). Guidance must respect it: `controller.gimbal_window_min_deg` (0 = off; AirSim profile 20) limits nose-up (axial braking) via `AdvancedHybridController::set_gimbal_window`; without it a braking pull-up at 18-52 m dragged the camera off the balloon in 4 of 30 flights (`doc/leso_dev_plan.md` "P7 续 2").
 - **AirSim batches are fragile**: no harness runs, rebuilds or mission-script edits while one is in flight.
-- **Acceptance-scenario launch timing is fixed** (user decision 2026-11-26): first command =
-  full pitch-over rate, launcher released on it. Keep `control.launch_rate_delay_s` /
-  `launch_rate_ramp_s` and the mission script's `--launcher-release-delay` at 0 in the AirSim
-  profile, and `launch.attitude_hold` false there (the mission script's profile sets it: on
-  the unlatched tray the thrust along the tray normal lets the craft slide back down it —
-  the 11-26 rate-ramp test doubled that slide and lost 2 of 14 flights to launch-phase
-  attitude deviations (one of them to the tray);
-  `--launch-attitude-hold` flies the latch launch, with `--launcher-release-delay` standing
-  in for a latch: the boost ends 17-22 ms after the latch opens, read from the accelerometer; see
-  AGENTS.md "Latch launch").
-  Launch-phase attitude failures (body jams in / is snapped by the tray, FC attitude
-  8-37 deg off for the rest of the flight) are a simulator effect: diagnose with
-  `tools/airsim_diag/launch_health.py`, fix in the simulator/FC, not by re-timing the launch.
+- **Acceptance-scenario launch timing**: the launcher is released on the first interceptor control
+  command (user decision 2026-11-26). Since 2026-12-04 that command is the held boost's for every
+  backend and launcher (user decision "一律使用有保持助推"; `launch.attitude_hold` and
+  `--launch-attitude-hold` are gone, and so is the rate hand-over ramp
+  `control.launch_rate_delay_s` / `launch_rate_ramp_s`): thrust_g along the body axis at zero body
+  rates until the accelerometer shows the craft free, then the guidance. Count `Ground launch
+  detected` per interceptor.log in every batch - the bridge says IN_AIR when the SITL baro drifts,
+  and such flights have no boost at all. Launch-phase attitude failures (body jams in / is snapped
+  by the tray) are a simulator effect: diagnose with `tools/airsim_diag/launch_health.py`, never by
+  re-timing the launch. See AGENTS.md "Launch boost in AirSim".
 - **UE memory**: the off-screen editor grows ~50 GB over a day; restart it (with the ABSOLUTE
   path to Blocks.uproject) before long batches, or balloon staging starts failing.
 - Headers order: `#pragma once`, then system → ROS → project. Naming: `snake_case` members/methods, `PascalCase` classes, `UPPER_CASE` constants, trailing `_` for members. Comments are intentionally mixed English/中文.
