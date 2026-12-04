@@ -41,23 +41,30 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
 - **Odometry-free**: ego-motion from IMU only; the controller's lateral observability dither provides the
   parallax baseline that makes monocular depth/scale observable
 - **Controller**: PN (proportional navigation) + IBVS, FOV keep-in-frame guard, soft-start ramp, axial jerk limit,
-  ground-launch boost (`launch.*` params: armed when the bridge's landed state is ON_GROUND at the
-  mission trigger). `launch.attitude_hold: true` (a latch, 卡扣): the craft is held in its mounted
-  attitude at `launch.thrust_g` of thrust-to-weight along the body axis until the latch lets go, which
-  the accelerometer shows - body-axis acceleration = specific force along body up - g cos(tilt), zero
-  on the latch whatever the thrust, above `launch.release_accel` for `launch.release_debounce` once
-  free - and the guidance owns thrust, tilt and lateral motion from that tick (node log: `Launch boost
-  ended at t+... by the latch release`). `launch.exit_speed` (not before `launch.min_duration`) is the
-  fallback for a launch without an accelerometer reading, `launch.max_duration` the timeout
-  (`launch_stalled()`, a "timed out" warning carrying the acceleration range while the latch held).
-  `false` (the AirSim tray) is the former boost - pitch toward the target within `launch.max_tilt_deg`
-  of vertical under `launch.accel` of vertical acceleration until the exit speed - and stays
-  bit-identical (`test/controller_rail_exit_test.cpp`). With the attitude held, three latch-launch-only
-  lateral settings apply: `controller.rail_quarantine_pn` and `leso.rail_att_floor_az` /
-  `leso.rail_atten_floor_az` (the legacy quarantine law at the observer's navigation constant; the
-  azimuth channel without the 15 % authority start and the 0.4 close floor: pre-strike miss median
-  0.12 m against 0.33 m without, 2026-12-03). Tests: `test/controller_launch_release_test.cpp` (the
-  latch release), `test/controller_launch_hold_test.cpp` (the hold and the fallback exits).
+  ground-launch boost (`launch.*`, six parameters: `enable`, `thrust_g`, `release_accel`,
+  `release_debounce`, `exit_speed`, `max_duration`; armed when the bridge's landed state is ON_GROUND
+  at the mission trigger; the only boost since 2026-12-04). The craft sits on the launcher's latch
+  (卡扣) in its mounted attitude and the boost's one job is to get it off: the whole attitude is held
+  and the thrust is `launch.thrust_g` of thrust-to-weight along the body axis until the accelerometer
+  shows the craft free - body-axis acceleration = specific force along body up - g cos(tilt), zero
+  while it is held whatever the thrust, above `launch.release_accel` for `launch.release_debounce` -
+  and the guidance owns thrust, tilt and lateral motion from that tick (node log: `Launch boost
+  ended at t+... by the latch release`). `launch.exit_speed` (climb rate or speed along the launch
+  axis) is the fallback for a detector that does not fire (no reading, `release_accel` 0, a threshold
+  above what the craft accelerates at), `launch.max_duration` the timeout (`launch_stalled()`, a
+  "timed out" warning carrying the acceleration range while the craft was held). Tests:
+  `test/controller_launch_release_test.cpp` (the release), `test/controller_launch_hold_test.cpp`
+  (the hold, the fallback exits), `test/controller_rail_exit_test.cpp` (bit identity of an airborne
+  engagement, of the boost without an accelerometer reading and of the observer stack against a
+  table recorded from commit 948629b, plus the ground-launch-only guidance branches).
+- **Ground-launch-only lateral settings** - for a mission that began on the launcher, which the node
+  decides at the trigger from the landed state; nothing that starts in the air gets them:
+  `controller.ground_launch_pn` (the legacy lateral law during the observer's launch quarantine at
+  the observer's navigation constant and the craft's own closing speed) and
+  `leso.ground_launch_att_floor_az` / `leso.ground_launch_atten_floor_az` (the observer's azimuth
+  channel without the 15 % authority start and the 0.4 close floor; handed over with
+  `LesoStack::reset(t, ground_launch)`). Pre-strike miss median 0.12 m against 0.33 m without
+  (2026-12-03, latch launches). All three off = the former law everywhere.
 - **Observability dither close-gates** (3 conditions, ALL must hold to dither): estimated range >
   `controller.dither_min_range`; bbox < `controller.dither_max_bbox` px (direct observable,
   immune to the (W, range) scale error that blinds the range gate — a large bbox = good size-SNR /
@@ -173,11 +180,11 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
 - Node plumbing: `leso.*` parameters -> `leso::LesoParams` -> `leso_.setParams(p)`, which
   MUST run after every `p.*` assignment. **`declare_parameter` defaults override the struct
   defaults** whenever a profile omits a key — keep them equal
-  (`test/leso_params_consistency_test.py`, static). One listed exception, `RAIL_SELECTED` there:
-  `leso.rail_att_floor_az` / `leso.rail_atten_floor_az` are declared 1.0 / 0.7 while the struct keeps
-  the former schedules (0.15 / 0.4); the node copies the declared values in only when
-  `launch.attitude_hold` is true, so the former boost never sees them. `[LESO-CFG]` in the node log is the
-  effective configuration; `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
+  (`test/leso_params_consistency_test.py`, static; no exception since 2026-12-04 - the same test
+  pins that the `launch.*` declared defaults are the profile's values, and that the ground-launch
+  gate reaches the observer only through `LesoStack::reset`'s second argument, taken from the landed
+  state before that reset). `[LESO-CFG]` in the node log is the effective configuration;
+  `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
 - AirSim profile lives in `betaflight/src/test/sitl/airsim_intercept_mission.py`
   (`apply_interceptor_profile`, plus `--param k=v` overrides).
 
@@ -248,28 +255,50 @@ Keep architecture-specific build/install/log outputs outside the source tree.
 - Never run `run_scenario.sh`, `colcon build`, or edit the mission script while an AirSim
   batch is in flight: the harness pkills every interceptor node, a rebuild swaps the binary
   under the running batch, and the mission script is re-read per flight.
-- Acceptance-scenario launch timing is fixed (user decision 2026-11-26): first command = full
-  pitch-over rate, launcher released on it. Keep `control.launch_rate_delay_s` /
-  `launch_rate_ramp_s` and the mission script's `--launcher-release-delay` at 0 in the AirSim
-  profile, and `launch.attitude_hold` false there (the mission script's profile sets it: on
-  the unlatched tray the thrust along the tray normal lets the craft slide back down it —
-  the 11-26 rate-ramp test doubled that slide and lost 2 of 14 flights to launch-phase
-  attitude deviations (one of them to the tray);
-  `--launch-attitude-hold` flies the latch launch, with `--launcher-release-delay` standing
-  in for a latch).
-- Latch launch (`--launch-attitude-hold`, 2026-12-03): the boost ends when the accelerometer shows
-  the craft accelerating along its axis, 17-22 ms after the latch opens in AirSim, with the craft at
-  ~1 m/s and 1.4-2.6 cm of travel (`Launch boost ended ... by the latch release` in interceptor.log;
-  in a recording: `imu.csv` az against `leso.csv` d65). What to know:
-  - The AirSim latch is a timer, not a force threshold: at `--launcher-release-delay 0.5` it opens
-    with the motors still spooling (actual thrust ~1 g; the commanded one is 4 g).
+- Acceptance-scenario launch timing: the launcher is released on the first interceptor control
+  command (user decision 2026-11-26). Since 2026-12-04 that first command is the held boost's -
+  thrust_g along the body axis at zero body rates, for every backend and every launcher (user
+  decision "一律使用有保持助推", which supersedes the earlier `launch.attitude_hold false` for the
+  AirSim tray; `--launch-attitude-hold` is gone) - and the guidance's pitch-over starts when the
+  accelerometer shows the craft free: on the unlatched tray at lift-off. Keep the mission script's
+  `--launcher-release-delay` at 0 in the acceptance scenario. The rate hand-over ramp
+  (`control.launch_rate_delay_s` / `launch_rate_ramp_s`) is gone with the unheld boost: 0 in every
+  profile, it doubled the slide back down the tray, and with the hold it would have scaled the
+  hold's own correction.
+- Launch boost in AirSim (`Launch boost ended ... by the latch release` in interceptor.log; in a
+  recording `imu.csv` az against `leso.csv` d65). What to know:
+  - A ground launch is recognised only if the bridge's landed state says ON_GROUND at the trigger.
+    When the bridge's landed detector flips to IN_AIR while the craft is armed and parked on the
+    launcher (baro height >= `landed.airborne_altitude`: 0.1 m in the simulator profile
+    `sitl_parameters.yaml` with a 0.05 m/s upward reading, or 0.3 m; 0.5 m on the real vehicle), no
+    boost, no hold and no ground-launch lateral settings are armed, and the craft leaves the pad
+    rotating under the guidance's first command: 5 of 13 launched flights in the user's 2026-12-04
+    morning runs, 1 of 19 in the batches of that day. Nothing can force the verdict (a
+    `launch.force`-style parameter was proposed and not built). Count `Ground launch detected` per
+    interceptor.log in every batch and void the flights without it.
+  - The AirSim latch stand-in is a timer (`--launcher-release-delay`), not a force threshold: at 0.5
+    it opens with the motors still spooling (actual thrust ~1 g; the commanded one is 4 g). On the
+    unlatched tray (delay 0) the craft sits until the ramping thrust carries it: the boost ends at
+    lift-off: 2026-12-04, t+0.26-0.28 s after MISSION at 45-50 deg launch axes, with the craft
+    8-13 cm down the tray slope and 5-60 mm off it (the pitch-over then reaches 100 deg/s).
+    With the 0.5 s stand-in the boost ends at t+0.58-0.61 s.
   - From the handover the thrust axis is 1.5 deg off the launch attitude after 20 cm of travel and
-    4.5 deg after 40 cm (AirSim): compare with the real launcher's guide length.
-  - The former held boost kept pushing 0.25 s along the 47 deg launch axis after the latch opened:
-    +5 m/s horizontal, a 5.1 s engagement (against 6.8 s now), 4.6 m of cross-track when the observer
-    took over and a 1 s near-zero-thrust phase - 1.0-1.4 m misses, 1 hit in 12. With the boost ending
-    at the latch: 16/16 hits, pre-strike miss 0.02-0.31 m (median 0.11).
+    4.5 deg after 40 cm (latch flights): compare with the real launcher's guide length.
+  - Judge the launch phase with `tools/airsim_diag/launch_health.py` (jam <= 48 ms, snap < 500
+    deg/s, attitude error < 5 deg at +1..+6 s) and the interceptor.log line above. The jam metric is
+    blind while the boost holds (the commanded rate is ~0 by design): `gyro_holds.py --min-ms 10`
+    and `jam_scan.py` cover it, and the supervisor does not report launcher collisions below 1 m.
+  - The boost that ended at a speed instead of the release (the rule before 2026-12-03) kept pushing
+    0.25 s along the 47 deg launch axis after the latch opened: +5 m/s horizontal, a 5.1 s engagement
+    (against 6.8 s), 4.6 m of cross-track when the observer took over and a 1 s near-zero-thrust
+    phase - 1.0-1.4 m misses, 1 hit in 12. Ending it at the release: 16/16 hits, pre-strike miss
+    0.02-0.31 m (median 0.11).
   - Do not cap `physics.v_climb` lower for it (10 m/s: 0/3, 1.4-1.6 m low at the pass).
+  - Real launcher: the speed fallback keys on the strapdown velocity, which has no at-rest clamp -
+    under strong latch vibration a rectified accelerometer bias could walk it to exit_speed inside
+    max_duration. Every real launch must end `by the latch release`; `by the fallback speed exit`
+    while the craft is still held is that signature (the fix would be to freeze the strapdown
+    integration while the landed state says ON_GROUND and the detector has not fired).
 - After a balloon strike at these speeds (17-19 m/s) the simulator's collision response spins the
   body to 40-60 rad/s and it ends up inverted, with saturated guidance commands for 0.8-3.1 s; the
   craft falls 20-45 m before the one-key RTH takes over. If RTH engages below ~5 m it flies home low

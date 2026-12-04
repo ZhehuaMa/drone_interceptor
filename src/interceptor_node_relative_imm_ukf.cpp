@@ -155,24 +155,19 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.a_z_slew", 20.0);   // Fix C/E: |da_z/dt| limit (m/s^3)
     this->declare_parameter<bool>("controller.enable_fov_clamp", true);
     // Ground-launch boost (see AdvancedHybridController): a mission triggered on the ground
-    // gets a thrust floor until the craft flies or the safety timeout expires. With
-    // launch.attitude_hold the craft is on a latch: the attitude is held where it was at the
-    // launch and the thrust is launch.thrust_g of thrust-to-weight along the body axis until the
-    // latch lets go, which the accelerometer shows as the body-axis acceleration (specific force
-    // along body up minus g cos(tilt): zero on the latch) rising above launch.release_accel for
-    // launch.release_debounce; the guidance takes over at that moment. Without the attitude
-    // hold (a tray the craft merely lies on) the craft pitches toward the target within
-    // launch.max_tilt_deg of vertical under launch.accel of vertical acceleration.
+    // starts with the craft on the launcher's latch, in the attitude it was mounted in. While it
+    // is held the attitude is held and the thrust is launch.thrust_g of thrust-to-weight along
+    // the body axis; it is free when the accelerometer shows the body-axis acceleration (specific
+    // force along body up minus g cos(tilt): zero on the latch) above launch.release_accel for
+    // launch.release_debounce, and the guidance takes over at that moment. launch.exit_speed is
+    // the fallback exit for a detector that does not fire, launch.max_duration the timeout.
+    // (Declared defaults = the profile's values, config/relative_imm_ukf_params.yaml.)
     this->declare_parameter<bool>("launch.enable", true);
-    this->declare_parameter<bool>("launch.attitude_hold", true);
-    this->declare_parameter<double>("launch.thrust_g", 2.5);
-    this->declare_parameter<double>("launch.exit_speed", 3.0);
-    this->declare_parameter<double>("launch.min_duration", 0.0);
-    this->declare_parameter<double>("launch.max_duration", 3.0);
-    this->declare_parameter<double>("launch.accel", 8.0);
-    this->declare_parameter<double>("launch.max_tilt_deg", 35.0);   // the yaml's value (was 25.0 here until 2026-12-02)
-    this->declare_parameter<double>("launch.release_accel", 2.0);       // m/s^2, body-axis acceleration that says the latch has let go
+    this->declare_parameter<double>("launch.thrust_g", 4.0);
+    this->declare_parameter<double>("launch.release_accel", 2.0);       // m/s^2, body-axis acceleration that says the craft is free
     this->declare_parameter<double>("launch.release_debounce", 0.02);   // s, it must stay above that for this long
+    this->declare_parameter<double>("launch.exit_speed", 5.0);          // m/s, fallback exit: climb rate or speed along the launch axis
+    this->declare_parameter<double>("launch.max_duration", 2.0);        // s, safety timeout
     // Guidance tuning (set_guidance_tuning) — operator-facing knobs promoted from hardcoded.
     this->declare_parameter<double>("controller.K_fwd", 2.0);       // axial accel gain
     this->declare_parameter<double>("controller.K_az", 2.0);        // vertical-speed tracking gain
@@ -225,19 +220,15 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("control.rate", 100.0);
     this->declare_parameter<double>("control.rate_tc", 0.02);
     this->declare_parameter<bool>("control.rate_control_attenuation", true);
-    // Launcher hand-over: the vehicle still sits on the launch tray when the first commands
-    // arrive, and a hard pitch-over right then tips it into the tray. Body-rate commands are
-    // held at zero for the delay, then ramped in over the ramp time (s; 0 = off).
-    this->declare_parameter<double>("control.launch_rate_delay_s", 0.0);
-    this->declare_parameter<double>("control.launch_rate_ramp_s", 0.0);
     this->declare_parameter<bool>("use_simulation", false);
     this->declare_parameter<bool>("collision_detection_enable", false);
     this->declare_parameter<double>("collision_min_ratio", 0.0);
     this->declare_parameter<bool>("controller.use_imu_axial_speed", false);
-    // Latch launch: while the observer is still in its launch quarantine the legacy lateral law
-    // uses the observer's navigation constant and the craft's own closing speed (the former
-    // schedules were tuned for the tray launch's slow climb). Off = the former law.
-    this->declare_parameter<bool>("controller.rail_quarantine_pn", true);
+    // Ground launch only (a mission that began on the launcher): while the observer is still in
+    // its launch quarantine the legacy lateral law uses the observer's navigation constant and
+    // the craft's own closing speed (the former schedules were tuned for a tray launch with an
+    // early pitch-over). Off = the former law.
+    this->declare_parameter<bool>("controller.ground_launch_pn", true);
     this->declare_parameter<double>("controller.target_axial_feedforward_limit", 0.0);
     this->declare_parameter<double>("controller.K_apn", 0.8);
     this->declare_parameter<double>("controller.K_apn_max_range", 40.0);
@@ -278,12 +269,12 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("leso.eta_atten_lo", 1.0);   // eta-keyed close attenuation
     this->declare_parameter<double>("leso.eta_atten_hi", 3.0);
     this->declare_parameter<double>("leso.atten_floor", 0.4);
-    // Latch launch only (launch.attitude_hold true), azimuth channel only: the azimuth channel
-    // must not spend its first second at 15 % authority nor have its reversing command cut to 0.4
-    // in the last second (the cross-track error the target opens before the craft is free is then
-    // worked off late and fast; 2026-12-03).
-    this->declare_parameter<double>("leso.rail_att_floor_az", 1.0);    // authority floor in place of the ramp's 0.15 start
-    this->declare_parameter<double>("leso.rail_atten_floor_az", 0.7);  // eta-keyed close-attenuation floor (leso.atten_floor otherwise)
+    // Ground launch only, the observer's azimuth channel: the channel must not spend its first
+    // second at 15 % authority nor have its reversing command cut to 0.4 in the last second (the
+    // cross-track error the target opens before the craft is free is then worked off late and
+    // fast; 2026-12-03). Applied when the stack is reset for a ground-launch mission, nowhere else.
+    this->declare_parameter<double>("leso.ground_launch_att_floor_az", 1.0);    // authority floor in place of the ramp's 0.15 start
+    this->declare_parameter<double>("leso.ground_launch_atten_floor_az", 0.7);  // eta-keyed close-attenuation floor (leso.atten_floor otherwise)
     this->declare_parameter<double>("leso.x2_deadband", 0.015);  // rad/s (harness; AirSim yaml 0.03)
     this->declare_parameter<double>("leso.x2_ctrl_tau", 0.02);   // s, EMA on control-side lam_dot (harness; AirSim yaml 0.35)
     this->declare_parameter<double>("leso.d_max", 15.0);         // rad/s^2 x3 clamp
@@ -454,8 +445,6 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     } else {
         ctrl_coeff_ = 1.0;
     }
-    launch_rate_delay_s_ = std::max(0.0, this->get_parameter("control.launch_rate_delay_s").as_double());
-    launch_rate_ramp_s_ = std::max(0.0, this->get_parameter("control.launch_rate_ramp_s").as_double());
     double N = this->get_parameter("controller.N").as_double();
     double K_att = this->get_parameter("controller.K_att").as_double();
     double K_yaw = this->get_parameter("controller.K_yaw").as_double();
@@ -502,31 +491,26 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         this->get_parameter("controller.dither_freq").as_double(),
         this->get_parameter("controller.dither_min_range").as_double(),
         this->get_parameter("controller.dither_max_bbox").as_double());
-    controller_->set_rail_quarantine_pn(this->get_parameter("controller.rail_quarantine_pn").as_bool());
+    controller_->set_ground_launch_pn(this->get_parameter("controller.ground_launch_pn").as_bool());
     launch_enable_ = this->get_parameter("launch.enable").as_bool();
-    launch_attitude_hold_ = this->get_parameter("launch.attitude_hold").as_bool();
     launch_thrust_g_ = this->get_parameter("launch.thrust_g").as_double();
-    launch_exit_speed_ = this->get_parameter("launch.exit_speed").as_double();
-    launch_min_duration_ = this->get_parameter("launch.min_duration").as_double();
-    launch_max_duration_ = this->get_parameter("launch.max_duration").as_double();
-    launch_accel_ = this->get_parameter("launch.accel").as_double();
-    launch_max_tilt_deg_ = this->get_parameter("launch.max_tilt_deg").as_double();
     launch_release_accel_ = this->get_parameter("launch.release_accel").as_double();
     launch_release_debounce_ = this->get_parameter("launch.release_debounce").as_double();
+    launch_exit_speed_ = this->get_parameter("launch.exit_speed").as_double();
+    launch_max_duration_ = this->get_parameter("launch.max_duration").as_double();
     if (launch_enable_) {
         if (!std::isfinite(launch_thrust_g_) || launch_thrust_g_ <= 0.0)
             throw std::invalid_argument("launch.thrust_g must be finite and > 0");
+        if (!std::isfinite(launch_max_duration_) || launch_max_duration_ <= 0.0)
+            throw std::invalid_argument("launch.max_duration must be finite and > 0");
+        if (!std::isfinite(launch_exit_speed_) || launch_exit_speed_ <= 0.0)
+            throw std::invalid_argument("launch.exit_speed must be finite and > 0");
         if (!std::isfinite(launch_release_accel_) || launch_release_accel_ < 0.0)
-            throw std::invalid_argument("launch.release_accel must be finite and >= 0 (0: the speed exits alone end the boost)");
+            throw std::invalid_argument("launch.release_accel must be finite and >= 0 (0: the fallback speed exit alone ends the boost)");
         if (!std::isfinite(launch_release_debounce_) || launch_release_debounce_ < 0.0 ||
             launch_release_debounce_ >= launch_max_duration_)
             throw std::invalid_argument("launch.release_debounce must be finite, >= 0 and < launch.max_duration");
-        if (!std::isfinite(launch_min_duration_) || launch_min_duration_ < 0.0 ||
-            launch_min_duration_ >= launch_max_duration_)
-            throw std::invalid_argument("launch.min_duration must be finite, >= 0 and < launch.max_duration");
-        controller_->set_launch_boost(launch_accel_, launch_exit_speed_,
-                                      launch_max_duration_, launch_max_tilt_deg_,
-                                      launch_attitude_hold_, launch_thrust_g_, launch_min_duration_);
+        controller_->set_launch_boost(launch_thrust_g_, launch_exit_speed_, launch_max_duration_);
         controller_->set_launch_release(launch_release_accel_, launch_release_debounce_);
     }
     controller_->set_range_smooth_tc(this->get_parameter("controller.range_smooth_tc").as_double());
@@ -603,20 +587,16 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         p.eta_atten_lo = this->get_parameter("leso.eta_atten_lo").as_double();
         p.eta_atten_hi = this->get_parameter("leso.eta_atten_hi").as_double();
         p.atten_floor = this->get_parameter("leso.atten_floor").as_double();
-        {
-            // Latch launch: the azimuth channel's two floors. With launch.attitude_hold false the
-            // LesoParams keep their defaults, which reproduce the two former schedules exactly.
-            const double rail_att_floor = this->get_parameter("leso.rail_att_floor_az").as_double();
-            const double rail_atten_floor = this->get_parameter("leso.rail_atten_floor_az").as_double();
-            if (!std::isfinite(rail_att_floor) || rail_att_floor < 0.0 || rail_att_floor > 1.0 ||
-                !std::isfinite(rail_atten_floor) || rail_atten_floor < 0.0 || rail_atten_floor > 1.0)
-                throw std::invalid_argument(
-                    "leso.rail_att_floor_az and leso.rail_atten_floor_az must be finite and in [0, 1]");
-            if (launch_attitude_hold_) {
-                p.rail_att_floor_az = rail_att_floor;
-                p.rail_atten_floor_az = rail_atten_floor;
-            }
-        }
+        // The azimuth channel's two ground-launch floors: the stack applies them only when it is
+        // reset for a mission that began with a ground launch.
+        p.ground_launch_att_floor_az = this->get_parameter("leso.ground_launch_att_floor_az").as_double();
+        p.ground_launch_atten_floor_az = this->get_parameter("leso.ground_launch_atten_floor_az").as_double();
+        if (!std::isfinite(p.ground_launch_att_floor_az) || p.ground_launch_att_floor_az < 0.0 ||
+            p.ground_launch_att_floor_az > 1.0 ||
+            !std::isfinite(p.ground_launch_atten_floor_az) || p.ground_launch_atten_floor_az < 0.0 ||
+            p.ground_launch_atten_floor_az > 1.0)
+            throw std::invalid_argument(
+                "leso.ground_launch_att_floor_az and leso.ground_launch_atten_floor_az must be finite and in [0, 1]");
         p.x2_deadband = this->get_parameter("leso.x2_deadband").as_double();
         p.x2_ctrl_tau = this->get_parameter("leso.x2_ctrl_tau").as_double();
         p.d_max = this->get_parameter("leso.d_max").as_double();
@@ -702,13 +682,14 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         RCLCPP_INFO(this->get_logger(),
             "[LESO-CFG] wo=%.2f N=%.2f N_low=%.2f ldot=[%.2f,%.2f] tau=%.3f dead=%.4f alat=%.1f "
             "apn=%.2f qrn=%.2f estLos=%d vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
-            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f railAtt=%.2f railClose=%.2f railQ=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f "
+            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f "
             "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f",
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
             p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
-            p.sft_bpx_on, p.att_eta_on, p.atten_floor, p.rail_att_floor_az, p.rail_atten_floor_az,
-            (int)this->get_parameter("controller.rail_quarantine_pn").as_bool(),
+            p.sft_bpx_on, p.att_eta_on, p.atten_floor,
+            p.ground_launch_att_floor_az, p.ground_launch_atten_floor_az,
+            (int)this->get_parameter("controller.ground_launch_pn").as_bool(),
             (int)this->get_parameter("estimation.gyro_attitude_during_mission").as_bool(),
             this->get_parameter("estimation.w_guess").as_double(),
             (int)this->get_parameter("estimation.freeze_width").as_bool(), leso_yaw_ff_gain_,
@@ -1914,7 +1895,7 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     // released, then leso) — no nesting with the bbox path (estimator -> leso).
     LesoInput leso_in;
     // With the LESO backend the legacy lateral law only runs during the observer's launch
-    // quarantine; the controller's rail-quarantine branch keys on that and takes the observer's
+    // quarantine; the controller's ground-launch branch keys on that and takes the observer's
     // navigation constant (leso_params_ is written once at construction, before this timer).
     leso_in.backend = leso_backend_;
     leso_in.pn_n = leso_params_.N;
@@ -2070,21 +2051,6 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
     cmd->bodyrates.x = ctrl_coeff_ * ctrl[1];
     cmd->bodyrates.y = ctrl_coeff_ * ctrl[2];
     cmd->bodyrates.z = ctrl_coeff_ * ctrl[3];
-    // Launcher hand-over. The first guidance tick asks for the full pitch-over rate (the
-    // K_att P-law saturates at max_body_rate) while the vehicle is still on the tray: the
-    // mission script releases it ~50-100 ms later and it slides back down the tray until
-    // the thrust builds. Tipping over inside the tray makes the simulator hold the body in
-    // its mounted/collision state, where the injected gyro is blind to the rotation that
-    // really happens: the FC attitude misses 10-25 deg for the rest of the flight (AirSim
-    // 2026-11-25/26: gyro held exactly for 65-300 ms in 9 of 66 flights; 5 of them were
-    // lost - flew backwards, 2 m low, or into the gimbal-window failure).
-    if (t_rel < launch_rate_delay_s_ + launch_rate_ramp_s_) {
-        const double ramp = std::max(launch_rate_ramp_s_, 1e-9);
-        const double scale = std::max(0.0, std::min(1.0, (t_rel - launch_rate_delay_s_) / ramp));
-        cmd->bodyrates.x *= scale;
-        cmd->bodyrates.y *= scale;
-        cmd->bodyrates.z *= scale;
-    }
     last_cmd_ = Eigen::Vector3d(cmd->bodyrates.x, cmd->bodyrates.y, cmd->bodyrates.z);
     // Capture the last good (detected) command for terminal coast-on-dropout. Stored AFTER the
     // EMA low-pass so coast reproduces the exact last-published attitude/thrust (straight-line
@@ -2226,9 +2192,27 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         reset_estimator();
         reset_control_cache();
         if (controller_) controller_->reset_dynamic_state();
+        // Ground launch? The bridge's debounced landed detector says ON_GROUND at the trigger:
+        // the mission starts from the launcher, so the launch boost is armed below and the
+        // ground-launch lateral settings apply - the observer's azimuth floors from this reset
+        // on, the controller's quarantine law from begin_ground_launch(). Absent/stale state (sim
+        // harness, missing feed) leaves the mission an airborne one.
+        bool ground_launch = false;
+        if (launch_enable_ && controller_) {
+            uint8_t landed;
+            double landed_t;
+            {
+                std::lock_guard<std::mutex> ol(odom_mtx_);
+                landed = landed_state_;
+                landed_t = landed_state_t_;
+            }
+            const double now_s = this->get_clock()->now().seconds();
+            ground_launch = landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND &&
+                            landed_t > 0.0 && now_s - landed_t < 1.0;
+        }
         {
             std::lock_guard<std::mutex> ll(leso_mtx_);
-            leso_.reset(this->get_clock()->now().seconds());
+            leso_.reset(this->get_clock()->now().seconds(), ground_launch);
             last_leso_step_t_ = -1.0;
             leso_dbg_ = leso::LesoOutput();
             leso_raw_valid_ = false;
@@ -2300,43 +2284,23 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         launch_stall_warned_ = false;
         launch_boost_armed_ = false;
         launch_end_logged_ = false;
-        // Ground-launch detection: the bridge's debounced landed detector says ON_GROUND at
-        // the trigger -> the mission starts from rest on the ground -> arm the launch boost.
-        // Absent/stale state (sim harness, missing feed) leaves behavior unchanged.
-        if (launch_enable_ && controller_) {
-            uint8_t landed;
-            double landed_t;
-            {
-                std::lock_guard<std::mutex> ol(odom_mtx_);
-                landed = landed_state_;
-                landed_t = landed_state_t_;
-            }
-            const double now_s = this->get_clock()->now().seconds();
-            if (landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND &&
-                landed_t > 0.0 && now_s - landed_t < 1.0) {
-                controller_->begin_ground_launch();
-                if (launch_attitude_hold_) {
-                    launch_boost_armed_ = true;   // its end is logged, even if it ends inside its first tick
-                    if (launch_release_accel_ > 0.0)
-                        RCLCPP_INFO(this->get_logger(),
-                            "Ground launch detected (landed state ON_GROUND): launch boost armed, attitude held "
-                            "(thrust %.2f g along the body axis until the latch releases: body-axis acceleration "
-                            "over %.2f m/s^2 for %.0f ms; fallback %.1f m/s of climb or along the launch axis "
-                            "(not before %.2f s); timeout %.1f s)",
-                            launch_thrust_g_, launch_release_accel_, launch_release_debounce_ * 1e3,
-                            launch_exit_speed_, launch_min_duration_, launch_max_duration_);
-                    else
-                        RCLCPP_INFO(this->get_logger(),
-                            "Ground launch detected (landed state ON_GROUND): launch boost armed, attitude held "
-                            "(thrust %.2f g along the body axis until the climb rate or the speed along the launch "
-                            "axis reaches %.1f m/s (not before %.2f s), or %.1f s; latch release detection is off)",
-                            launch_thrust_g_, launch_exit_speed_, launch_min_duration_, launch_max_duration_);
-                } else
-                    RCLCPP_INFO(this->get_logger(),
-                        "Ground launch detected (landed state ON_GROUND): launch boost armed "
-                        "(a_z >= %.1f m/s^2 until v_z >= %.1f m/s or %.1f s)",
-                        launch_accel_, launch_exit_speed_, launch_max_duration_);
-            }
+        if (ground_launch) {
+            controller_->begin_ground_launch();
+            launch_boost_armed_ = true;   // its end is logged, even if it ends inside its first tick
+            if (launch_release_accel_ > 0.0)
+                RCLCPP_INFO(this->get_logger(),
+                    "Ground launch detected (landed state ON_GROUND): launch boost armed, attitude held "
+                    "(thrust %.2f g along the body axis until the latch releases: body-axis acceleration "
+                    "over %.2f m/s^2 for %.0f ms; fallback %.1f m/s of climb or along the launch axis; "
+                    "timeout %.1f s)",
+                    launch_thrust_g_, launch_release_accel_, launch_release_debounce_ * 1e3,
+                    launch_exit_speed_, launch_max_duration_);
+            else
+                RCLCPP_INFO(this->get_logger(),
+                    "Ground launch detected (landed state ON_GROUND): launch boost armed, attitude held "
+                    "(thrust %.2f g along the body axis until the climb rate or the speed along the launch "
+                    "axis reaches %.1f m/s, or %.1f s; latch release detection is off)",
+                    launch_thrust_g_, launch_exit_speed_, launch_max_duration_);
         }
         transition_to_state(MissionState::INITIALIZING, "Mission launch command");
         publish_mission_state(true);

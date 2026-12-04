@@ -1166,13 +1166,15 @@ struct LesoParams {
     double eta_atten_lo = 1.0;     // eta-keyed close attenuation window
     double eta_atten_hi = 3.0;
     double atten_floor = 0.4;
-    // Latch launch (launch.attitude_hold), AZIMUTH channel only. The node sets them then; the
-    // defaults reproduce the two azimuth schedules above exactly. A craft that leaves a latch has
-    // the target's lateral motion against it from its first free tick: with the ramp's 15 % start
-    // and the close attenuation's 0.4 floor the cross-track error it opens is worked off late and
-    // fast. AirSim 2026-12-03, latch-only boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights) without.
-    double rail_att_floor_az = 0.15;    // azimuth authority floor in place of the ramp's 0.15 start
-    double rail_atten_floor_az = 0.4;   // azimuth eta-keyed close-attenuation floor (atten_floor otherwise)
+    // Ground launch, AZIMUTH channel only: applied when the stack is reset for a mission that
+    // began with a ground launch (LesoStack::reset's second argument), nowhere else. A craft held
+    // on its launch attitude until it is free has the target's lateral motion against it from its
+    // first free tick: with the ramp's 15 % start and the close attenuation's 0.4 floor the
+    // cross-track error it opens is worked off late and fast. AirSim 2026-12-03, latch-only
+    // boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights)
+    // with them, 0.26-0.46 m (median 0.33, 4 flights) without.
+    double ground_launch_att_floor_az = 1.0;    // azimuth authority floor in place of the ramp's 0.15 start
+    double ground_launch_atten_floor_az = 0.7;  // azimuth eta-keyed close-attenuation floor (atten_floor otherwise)
     double x2_deadband = 0.015;    // rad/s, deadband (HARNESS; AirSim yaml 0.03)
     double x2_ctrl_tau = 0.02;     // s, EMA on the CONTROL-side lam_dot (HARNESS
                                    // default — terminal agility; AirSim yaml 0.35:
@@ -1312,7 +1314,10 @@ public:
         reinit_pending_ = false;
         fx_latest_ = 0.0;
     }
-    void reset(double t_reset = -1.0) {
+    // The mission epoch. ground_launch: this mission began with a ground launch (the node says so
+    // when it arms the launch boost) - the azimuth channel's two ground-launch floors
+    // (LesoParams::ground_launch_*) apply from this reset to the next one, and to nothing else.
+    void reset(double t_reset = -1.0, bool ground_launch = false) {
         az_ = MultiRateLESO3(channelCfg(p_));
         el_ = MultiRateLESO3(channelCfg(p_));
         eta_.reset();
@@ -1328,9 +1333,11 @@ public:
         t_reset_ = t_reset;
         eta_ema_ = 0.0;
         sft_bpx_ok_ = false;
+        ground_launch_ = ground_launch;
     }
 
     bool initialized() const { return az_.initialized() && el_.initialized(); }
+    bool groundLaunch() const { return ground_launch_; }
 
     // Decoupled LOS measurement (world frame, from the timestamp-matched camera
     // pose + pixel ray) + bbox size. Returns false when the frame was rejected.
@@ -1447,21 +1454,27 @@ public:
         // stale-vision authority taper
         const double vis_age = t_now - std::max(az_.lastMeasT(), el_.lastMeasT());
         const double att_stale = std::exp(-std::max(vis_age - p_.stale_taper_s, 0.0) / p_.stale_tau);
+        // A ground launch raises the azimuth channel's two floors (LesoParams::ground_launch_*):
+        // the craft has the target's lateral motion against it from its first free tick. Both are
+        // attenuations: used as given in [0, 1], clamped to 1 above it, and a non-finite value
+        // keeps the schedule's own floor.
+        const double floor_far = ground_launch_ ? floorClamp(p_.ground_launch_att_floor_az, 0.15) : 0.15;
+        const double floor_close = ground_launch_ ? floorClamp(p_.ground_launch_atten_floor_az, 0.4) : 0.4;
         // eta-keyed close attenuation (1 -> atten_floor over [lo, hi]); the azimuth channel's
-        // floor is the rail one when the node raised it
+        // floor is the ground-launch one
         const double att_eta_az = (eta > p_.eta_atten_lo)
             ? clamp((p_.eta_atten_hi - eta) / std::max(p_.eta_atten_hi - p_.eta_atten_lo, 1e-6),
-                    std::max(p_.atten_floor, railFloor(p_.rail_atten_floor_az, 0.4)), 1.0)
+                    std::max(p_.atten_floor, floor_close), 1.0)
             : 1.0;
         // far-range authority ramp: ETA-keyed (scale-free), EMA-smoothed
         eta_ema_ += clamp(dt / std::max(p_.att_eta_tau, 1e-3), 0.0, 1.0) * (eta - eta_ema_);
         const double att_far = 0.15 + 0.85 * clamp(eta_ema_ / std::max(p_.att_eta_on, 1e-6), 0.0, 1.0);
-        // azimuth: the ramp floored for a rail launch. out.att is the attenuation APPLIED to a_az.
-        out.att = att_eta_az * att_stale * std::max(att_far, railFloor(p_.rail_att_floor_az, 0.15));
+        // azimuth: the ramp floored for a ground launch. out.att is the attenuation APPLIED to a_az.
+        out.att = att_eta_az * att_stale * std::max(att_far, floor_far);
         // the elevation channel (vertical PN) keeps full close-range authority: the
         // eta-keyed attenuation exists to damp the horizontal close-range weave, and
         // cutting the vertical law to 0.4 inside t_go < 1 s is what let the LOS
-        // elevation rate run away in the terminal (2026-11-25). Neither rail floor touches it:
+        // elevation rate run away in the terminal (2026-11-25). Neither ground-launch floor touches it:
         // its own ramp is what the cascade hands over to at quarantine_s.
         const double att_el = att_stale * att_far;
 
@@ -1527,11 +1540,11 @@ private:
         return std::abs(dev) > thr ? med : newest;
     }
 
-    // A rail floor is an attenuation: [0, 1]; anything else (non-finite included) is the
-    // former schedule's value.
-    static double railFloor(double v, double former)
+    // A floor is an attenuation: [0, 1]; anything else (non-finite included) is the schedule's
+    // own value.
+    static double floorClamp(double v, double own)
     {
-        return std::isfinite(v) ? clamp(v, 0.0, 1.0) : former;
+        return std::isfinite(v) ? clamp(v, 0.0, 1.0) : own;
     }
 
     static LesoChannelConfig channelCfg(const LesoParams& p) {
@@ -1602,6 +1615,7 @@ private:
     double el_hist_[5] = {0, 0, 0, 0, 0};
     int hist_idx_ = 0;
     double t_reset_ = -1.0;                    // quarantine epoch (mission start)
+    bool ground_launch_ = false;               // this mission began with a ground launch (reset's argument)
     double fed_az_ = 0.0, fed_el_ = 0.0, fed_t_ = -1.0;   // last fed measurement
     bool fed_ok_ = false;
 };

@@ -1,11 +1,10 @@
-// Unit tests of the latch release of the ground-launch boost with the attitude held
-// (AdvancedHybridController, src/advanced_hybrid_controller.h): the boost's one job is to get the
-// craft off the launcher's latch. While the latch holds nothing of the guidance is followed
-// (pinned by controller_launch_hold_test.cpp); the moment it lets go the guidance owns everything.
+// Unit tests of the latch release of the ground-launch boost (AdvancedHybridController,
+// src/advanced_hybrid_controller.h): the boost's one job is to get the craft off the launcher's
+// latch. While the latch holds nothing of the guidance is followed (pinned by
+// controller_launch_hold_test.cpp); the moment it lets go the guidance owns everything.
 // The release is read from the accelerometer: on the latch the craft does not move however hard
 // the motors push, so the specific force along the body up axis is g cos(tilt); once free it
-// rises by the craft's own axial acceleration. The former boost (attitude_hold off) must not
-// react to that reading at all (its bit-identity is pinned by controller_rail_exit_test.cpp).
+// rises by the craft's own axial acceleration.
 //
 // Build and run (one line):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -I/usr/include/eigen3 test/controller_launch_release_test.cpp -o /tmp/launch_release && /tmp/launch_release
@@ -76,12 +75,13 @@ namespace
     // The accelerometer's reading on the latch: the craft does not move, the latch makes up the rest.
     double latched(const Eigen::Matrix3d& R) { return G * R(2, 2); }
 
-    // A held launch of thrust_g with the release detector armed (threshold, debounce).
+    // A launch of thrust_g with the release detector armed (threshold, debounce); the fallback
+    // exit speed is the helper's 5 m/s.
     AdvancedHybridController launch(double release_accel, double debounce, double thrust_g = 4.0,
-                                    double min_duration = 0.0, double max_duration = 2.0)
+                                    double max_duration = 2.0)
     {
         auto c = controller();
-        c.set_launch_boost(8.0, 5.0, max_duration, 25.0, true, thrust_g, min_duration);
+        c.set_launch_boost(thrust_g, 5.0, max_duration);
         c.set_launch_release(release_accel, debounce);
         c.begin_ground_launch();
         return c;
@@ -119,7 +119,7 @@ int run()
     // The reading steps to g cos(tilt) + 5 (the craft accelerates at 5 m/s^2 along its axis) at
     // t = 0.5: the first tick above arms the detector, the next one is still inside the 20 ms
     // debounce, and the boost is over by the tick after that - with the craft at 0.3 m/s, far
-    // below the 5 m/s the former speed rule waited for.
+    // below the 5 m/s the boost used to wait for (the fallback exit speed).
     {
         State s; s.R = mounted(44.0); s.f_axis = latched(s.R);
         auto c = launch(2.0, 0.02);
@@ -133,13 +133,13 @@ int run()
         s.k = 51; tick(c, s); tick(plain, s);
         require(c.launch_boost_active(), "10 ms above the threshold: inside the 20 ms debounce");
         s.k = 52;
-        std::vector<double> ended = tick(c, s), plain_cmd = tick(plain, s);
-        if (c.launch_boost_active()) {                   // (a rounding step at the edge of the debounce)
-            s.k = 53; ended = tick(c, s); plain_cmd = tick(plain, s);
+        std::vector<double> ended, plain_cmd;
+        for (; c.launch_boost_active() && s.k < 60; ++s.k) {   // until the boost is over (a rounding step at the edge of the debounce is allowed)
+            ended = tick(c, s); plain_cmd = tick(plain, s);
         }
         require(!c.launch_boost_active(), "20 ms above the threshold: the boost is over");
         require(c.launch_released(), "...and it ended on the latch release");
-        require(s.k <= 53, "the boost is over by the third control tick after the reading first exceeded the threshold");
+        require(s.k - 50 <= 3, "the boost is over by the third control tick after the reading first exceeded the threshold (it was not before the second)");
         require(std::abs(c.launch_axis_accel_lo()) < 1e-9 && std::abs(c.launch_axis_accel_hi()) < 1e-9,
                 "the latch-held range is the below-threshold readings only: the ticks that armed the detector are not in it");
         require(std::abs(c.launch_axis_accel() - 5.0) < 1e-9, "the body-axis acceleration is the reading over g cos(tilt)");
@@ -226,26 +226,24 @@ int run()
         require(!d.launch_boost_active(), "free and accelerating from the first tick: released within the debounce");
     }
 
-    // ---- 6. min_duration delays the fallback speed exit only, never the release ---------------
+    // ---- 6. nothing delays the release: a craft already at the fallback speed is not held either --
     {
         State s; s.R = mounted(44.0); s.f_axis = latched(s.R);
-        auto c = launch(2.0, 0.02, 4.0, 1.0);              // min_duration 1.0
+        auto c = launch(2.0, 0.02);
         for (s.k = 0; s.k < 50; ++s.k) tick(c, s);
         s.f_axis = latched(s.R) + 5.0;
         for (int i = 0; i < 4; ++i) { tick(c, s); ++s.k; }
-        require(!c.launch_boost_active() && c.launch_released(), "min_duration 1.0 does not hold a release seen at t = 0.5");
-        // The same launch without an accelerometer reading: the speed exit waits for min_duration.
+        require(!c.launch_boost_active() && c.launch_released(), "a release seen at t = 0.5 ends the boost");
+        // The fallback speed alone ends it from the first tick (the hold is not a minimum time).
         State q; q.R = mounted(44.0); q.v_own = 8.0 * q.R.col(2);     // above the 5 m/s from the first tick
-        auto d = launch(2.0, 0.02, 4.0, 1.0);
-        for (q.k = 0; q.k < 100; ++q.k) tick(d, q);
-        require(d.launch_boost_active(), "fallback: 8 m/s along the axis before min_duration does not end the boost");
-        tick(d, q);                                            // k = 100: held_for = 1.0
-        require(!d.launch_boost_active() && !d.launch_released(), "fallback: the speed exit at min_duration");
+        auto d = launch(2.0, 0.02);
+        tick(d, q);
+        require(!d.launch_boost_active() && !d.launch_released(), "fallback: 8 m/s along the axis end the boost on the first tick");
     }
 
     // ---- 7. the fallback: no accelerometer reading reaches the controller ---------------------
     // NaN (no reading), a non-finite attitude component, or the detector switched off
-    // (release_accel 0): the former rule alone ends the boost - at exit_speed along the launch
+    // (release_accel 0): the speed fallback alone ends the boost - at exit_speed along the launch
     // axis - and launch_released() stays false, so a log never blames the latch for it.
     {
         auto run_fallback = [&](double release_accel, double f_axis) {
@@ -347,22 +345,7 @@ int run()
         require(max_rel < 1e-6, msg);
     }
 
-    // ---- 10. the former boost (attitude_hold off) never looks at the accelerometer -----------------
-    {
-        State s; s.R = mounted(44.0); s.f_axis = latched(s.R) + 50.0;   // "released" from the first tick
-        auto former = controller();
-        former.set_launch_boost(8.0, 5.0, 2.0, 25.0);
-        former.set_launch_release(2.0, 0.02);
-        former.begin_ground_launch();
-        for (s.k = 0; s.k < 100; ++s.k) { s.v_z = 1.0; tick(former, s); }   // 1 m/s of climb: below 5
-        require(former.launch_boost_active() && !former.launch_released(),
-                "former boost: 50 m/s^2 on the accelerometer for a second changes nothing");
-        require(std::isnan(former.launch_axis_accel()), "former boost: the reading is not even turned into an acceleration");
-        s.k = 100; s.v_z = 5.0; tick(former, s);
-        require(!former.launch_boost_active() && !former.launch_released(), "former boost: the climb rate ends it, as before");
-    }
-
-    // ---- 11. the detector is re-armed per launch and cleared with the rest -----------------------
+    // ---- 10. the detector is re-armed per launch and cleared with the rest -----------------------
     {
         State s; s.R = mounted(44.0); s.f_axis = latched(s.R);
         auto c = launch(2.0, 0.02);
@@ -396,7 +379,7 @@ int run()
                 "begin_ground_launch re-arms with no verdict, no reading and no range");
     }
 
-    // ---- 12. the detector's parameters are checked -------------------------------------------------
+    // ---- 11. the detector's parameters are checked -------------------------------------------------
     {
         auto c = controller();
         for (double bad : {NAN_V, std::numeric_limits<double>::infinity()}) {
@@ -416,7 +399,7 @@ int run()
         c.set_launch_release(0.0, 0.0);                 // valid: off, no debounce
     }
 
-    // ---- 13. the latch-held range: each end by itself --------------------------------------------
+    // ---- 12. the latch-held range: each end by itself --------------------------------------------
     // What a real launcher's shake looks like to the detector: 10 ticks 3 m/s^2 under the latch
     // reading, 10 ticks 1.5 over it (under the 2 m/s^2 threshold), 10 on it, then the release.
     // The launch messages report -3 .. +1.5: the upper end is what the threshold has to clear.

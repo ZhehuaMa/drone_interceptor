@@ -105,8 +105,9 @@ if(BUILD_TESTING)
     target_link_libraries(controller_leso_el_term_test m)
     add_test(NAME controller_leso_el_term_test COMMAND controller_leso_el_term_test)
 
-    # Pins the default (acceptance) path and the observer stack bit-for-bit against a table recorded
-    # before the rail-exit change, and the rail-only branches (test/rail_exit_golden.h).
+    # Pins an airborne engagement, the boost without an accelerometer reading and the observer stack
+    # bit-for-bit against a table recorded before the held-only boost refactor, and the ground-launch-only
+    # guidance branches (test/rail_exit_golden.h).
     add_executable(controller_rail_exit_test test/controller_rail_exit_test.cpp)
     target_link_libraries(controller_rail_exit_test m)
     add_test(NAME controller_rail_exit_test COMMAND controller_rail_exit_test)
