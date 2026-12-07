@@ -34,9 +34,22 @@ def _parse_extra_params(raw):
     return out
 
 
+def _simulation_overrides(use_simulation):
+    """Parameter overrides of a simulation launch (use_simulation:=true: what every ROS-harness
+    entry point passes - prototype/run_scenario.sh, run_one.sh, the two-terminal recipe of
+    ros2_sim_node.py). The harness publishes a bias-free IMU, and the profile's imu_bias is the
+    real machine's accelerometer calibration (user rule 2026-12-07: zeros for the simulator, the
+    calibrated vector for the vehicle): it must not be subtracted from a bias-free measurement.
+    Applied after the profile file and ahead of extra_params, so a caller can still set imu_bias."""
+    if str(use_simulation).strip().lower() in ('true', '1'):
+        return {'imu_bias': [0.0, 0.0, 0.0]}
+    return {}
+
+
 def _launch_setup(context):
     extra_raw = LaunchConfiguration('extra_params').perform(context).strip()
     extra = _parse_extra_params(extra_raw) if extra_raw else {}
+    simulation = _simulation_overrides(LaunchConfiguration('use_simulation').perform(context))
 
     interceptor_node = Node(
         package='drone_interceptor',
@@ -45,6 +58,7 @@ def _launch_setup(context):
         output='screen',
         parameters=[
             LaunchConfiguration('parameters'),
+            *([simulation] if simulation else []),
             {'use_simulation': LaunchConfiguration('use_simulation')},
             {'radar.enable': LaunchConfiguration('use_radar')},
             {'radar.reintercept_enable': LaunchConfiguration('radar_reintercept_enable')},
@@ -67,7 +81,8 @@ def generate_launch_description():
         description='Relative IMM-UKF parameters file (defaults to the packaged profile).'
     )
 
-    # Declare a launch argument to switch between simulation and real mode
+    # Declare a launch argument to switch between simulation and real mode. A simulation launch
+    # also zeroes imu_bias (see _simulation_overrides).
     use_simulation_arg = DeclareLaunchArgument(
         'use_simulation',
         default_value='False',

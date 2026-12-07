@@ -5,34 +5,55 @@ interceptor_node_relative_imm_ukf:
     collision_min_ratio: 0.2
 
     # ---- Guidance backend switch (A/B) ---------------------------------------
-    # "imm_ukf" (default): PN/APN over the 10D relative IMM-UKF state.
+    # "imm_ukf" : PN/APN over the 10D relative IMM-UKF state.
     # "leso": gyro-decoupled LOS filter + per-channel 3rd-order LESO
     # (leso_guidance.h; doc/leso_dev_plan.md). The mission script's
-    # --guidance-backend CLI overrides this per run. leso.* tuning below is
-    # the AIRSIM profile (deployed-noise hardened, 2026-11-16): the harness
-    # (ros2_sim_node, 1.5 px noise) prefers the hotter defaults in the node
-    # (N 5.5 etc.) — override per scenario via extra_params when needed.
+    # --guidance-backend CLI overrides this per run (its batches fly leso).
+    # The leso.* block and the keys marked [LESO profile] further down are
+    # the control parameters the AirSim mission flies (synced 2026-12-07):
+    # the same observer, lateral and terminal-limit tuning on the real
+    # machine. Not the same: the closing-speed ceiling controller.v_des is a
+    # per-run CLI value in the simulator (20 / 40 / 60 m/s) and stays 20
+    # here; camera.* and imu_bias below are the REAL machine's - the
+    # simulator's own are written by the mission script.
     guidance:
-      backend: "imm_ukf"
-    # LESO backend tuning — HOT/HARNESS profile (ideal-ish detector, matches
-    # the node's struct defaults). The AIRSIM cold profile (detector-jitter
-    # hardened: lower N, heavier smoothing, yaw-ff off, multiplicative eta
-    # noise, b0 authority ramp) is applied by airsim_intercept_mission.py's
-    # apply_interceptor_profile when --guidance-backend leso — the mission
-    # script is where deployed-detector knowledge lives. Keys here mirror the
-    # hot struct defaults for visibility.
+      backend: "leso"
+    # LESO backend tuning — the profile the AirSim mission flies, synced here
+    # from airsim_intercept_mission.py's apply_interceptor_profile on
+    # 2026-12-07 so that the real machine and the simulator run ONE set of
+    # control parameters (detector-jitter hardened: lower wo and N, a longer
+    # lamdot EMA over a smaller deadband, yaw feedforward off). Until then
+    # this block carried the HOT/HARNESS profile (ideal detector, 1.5 px
+    # noise) and the mission script layered the AirSim values on top.
+    #   - The mission script still writes these same values on top of this
+    #     file for a leso run: the two must stay equal
+    #     (test_profile_matches_airsim_mission in test/leso_params_consistency_test.py).
+    #   - ROS-harness scenarios started through prototype/run_scenario.sh
+    #     keep the former hot profile and their imm_ukf default arm through
+    #     that script's extra_params overlay (the deployed hardening in this
+    #     file once took its orbit_fast scenario from 5/5 to 0/3:
+    #     doc/leso_dev_plan.md, P4 续 item 4); run_one.sh and manual launches
+    #     run this file as it is.
     leso:
-      wo: 15.0
-      N: 5.5
-      N_low: 4.5
-      x2_ctrl_tau: 0.02
-      x2_deadband: 0.015
-      yaw_ff_gain: 1.0
-      yaw_ff_tau: 0.05
-      yaw_ff_max: 3.0
-      a_lat_max: 12.0
-      eta_q: 0.02
-      eta_sigma_frac: 0.0
+      wo: 8.0                  # 1/s observer bandwidth. The bbox lands ~87 ms after exposure
+                              # (p95 104 ms): wo*delay must stay below ~0.7-1. 15 was tuned in
+                              # the ROS harness (50 ms) and sat at the stability edge here.
+      N: 5.0                   # PN on the OWNSHIP closing speed: a = N*Vc_own*lamdot
+      N_low: 4.0               # ... scheduled down to N_low at |lamdot| >= N_ldot_hi
+      x2_ctrl_tau: 0.08        # s, control-side lamdot EMA (the observer's lamdot is clean
+                              # now: a longer EMA only lagged the terminal)
+      x2_deadband: 0.004       # rad/s, below the estimate's own noise (0.02); 0.015 froze the
+                              # small terminal rates (true lamdot 0.03-0.08 rad/s on the approach)
+      yaw_ff_gain: 0.0         # heading P-only on the boresight-relative bearing: the lamdot
+      yaw_ff_tau: 0.05         #   feedforward wagged the nose under the noisy estimate
+      yaw_ff_max: 0.5          # rad/s, cap on the yaw feedforward (gain 0: unused)
+      a_lat_max: 14.0          # m/s^2 per channel; 8 saturated through the whole terminal
+                              # whenever the LOS rate exceeded ~0.07 rad/s at 22 m/s closing
+      # eta noise model of the legacy size-Kalman eta filter only (leso.eta_estimator "kalman";
+      # its value is kept as eta_legacy for comparison): the default slope estimator
+      # (leso.eta_estimator "slope") does not read these three.
+      eta_q: 0.01              # (1/s)^2/s eta process noise
+      eta_sigma_frac: 0.15     # multiplicative bbox-size noise (the tracker over-bounds the box by 15-25%)
       eta_r_floor: 0.01
       eta_gain_cap: 2.5
       atten_floor: 0.4
@@ -50,16 +71,32 @@ interceptor_node_relative_imm_ukf:
       ground_launch_att_floor_az: 1.0     # azimuth-channel authority floor in place of the ramp's 0.15 start
       ground_launch_atten_floor_az: 0.7   # azimuth-channel eta-keyed close-attenuation floor (atten_floor otherwise)
       el_term_max: 3.0
+      quarantine_s: 2.5        # s after the mission start: frames are accepted but the observer
+                              # is held (launch pitch-over outliers)
+      use_estimator_los: true  # measurement = the IMM-UKF's filtered bearing, which equals the
+                              # raw pixel+pose LOS of the same image to 0.1-0.2 mrad and
+                              # rejects the deployed detector's frame jitter
+      vertical_pn: true        # vertical law = elevation PN (the cascaded altitude track lagged
+                              # the climb AirSim demands: 9-14 m/s needed vs 4-9 realised)
+      aim_drop_m: 0.20         # m, aim this far BELOW the bbox centre. AirSim balloon geometry:
+                              # its envelope centre sits above the pawn origin the mission
+                              # scores, so aiming at the centre passed high. TARGET-SPECIFIC:
+                              # 0 aims at the visual centre.
+      apn_kr: 0.0              # scale-free APN bias: off (noise-dominated in replay)
+      sft_enable: false        # scale-free terminal axial braking: off (it braked to the
+                              # target's speed and left +-0.7-0.9 m along-track misses)
 
-    # Accelerometer bias in body frame, subtracted before the strapdown preintegration
-    # (dv_own = ∫(R·(f_imu − bias) − g)dt). The ROS2 Python sim harness publishes a bias-free
-    # IMU, so zeros there. 
-    imu_bias: [0.0, 0.0, 0.0]
-    # Real-hardware calibration (2026-11-09, ARROWF405V5, 11600 静置
+    # Accelerometer bias in body frame (m/s^2), subtracted before the strapdown preintegration
+    # (dv_own = ∫(R·(f_imu − bias) − g)dt).
+    # THE REAL MACHINE'S CALIBRATION (2026-11-09, ARROWF405V5, 11600 静置
     # 样本/60s, imu_bias_calibration.py; 电机静止): x/y 可忽略, z=+6.9mg 主导。
     # 验证: 标定后无桨 MISSION own_vz 漂移 0.33 -> 0.02 m/s² (17x); 偏置随温度漂移,
     # 大温差/长间隔后建议重标 (冷机首任务的旧漂移可能与热机标定值不符)。
-    # imu_bias: [0.0026, -0.0014, 0.0675]
+    # Simulations publish a bias-free IMU and must not subtract it (user rule 2026-12-07:
+    # zeros for AirSim, this vector for the real machine): the AirSim mission script writes
+    # [0.0, 0.0, 0.0] into the profile it generates (apply_interceptor_profile), and
+    # launch_relative_imm_ukf.py zeroes the key for use_simulation:=true (the ROS harness).
+    imu_bias: [0.0026, -0.0014, 0.0675]
 
     # Topic names are read at startup; restart the node after changing them.
     topics:
@@ -181,8 +218,8 @@ interceptor_node_relative_imm_ukf:
       #   intrinsics: 9-element row-major K matrix [fx 0 cx; 0 fy cy; 0 0 1] used DIRECTLY
       #               (takes precedence over fov_deg when both are set; skew/last-row entries
       #               are validated, lens distortion is NOT modeled).
-      fov_deg: 72.0
-      # intrinsics: [1321.3, 0.0, 960.0, 0.0, 1321.3, 600.0, 0.0, 0.0, 1.0]
+      fov_deg: 71.51 # Horizontal FOV, 71.51° with 4mm lens, 51.28 with 6mm lens for SC233HGS
+      # intrinsics: [1057.3, 0.0, 768.0, 0.0, 1057.3, 480.0, 0.0, 0.0, 1.0]
       # Semi-strapdown single-axis pitch gimbal: servo keeps the boresight near-horizontal in the
       # world frame regardless of body pitch (with servo lag). The ACTUAL camera-to-world orientation
       # q_C_W is published on /fpv/gimbal (sensor_msgs/Imu, orientation = camera->world quaternion) —
@@ -205,7 +242,7 @@ interceptor_node_relative_imm_ukf:
       K_dz_dn: 2.0     # 1/s, descent responsiveness
       # Cruise closing-speed ceiling. The observed terminal floor below prevents proximity-only
       # braking on a stable approach; estimates of current target motion can still aid guidance.
-      v_des: 20.0  # m/s, ceiling for both cruise and the terminal floor
+      v_des: 40.0  # m/s, ceiling for both cruise and the terminal floor
       use_imu_axial_speed: true   # Short-horizon IMU speed aiding; no odometry input
       # From rest only (a mission that began on the launcher, or hovering - standing_start below):
       # while the observer is still in its launch quarantine the former lateral law runs with the
@@ -260,7 +297,12 @@ interceptor_node_relative_imm_ukf:
       gimbal_window_keep_frac: 0.5
       # Heading-rate limit (rad/s): a bearing error becomes an image sweep on a pitch-only camera;
       # faster than the tracker follows, the box lags and the heading loop runs away. 0 = off.
-      max_yaw_rate: 0.0
+      # [LESO profile] 0.15 rad/s (8.6 deg/s; was 0 = off). The camera yaws with the body, so
+      # the heading P-law turns a bearing error into an image sweep the tracker must follow: in
+      # an AirSim batch without the limit a 2-5 deg bearing error at activation grew into a
+      # 38-46 deg boresight swing and 57-61 deg of bank (2026-11-25), and the 24 hits never
+      # commanded more than 8 deg/s of yaw. A controller limit: it binds both backends.
+      max_yaw_rate: 0.15
       # FOV keep-in-frame guard
       # Gimbal altitude corrections only reinforce the target's relative-height direction:
       # an upper target below the boresight cannot override a ground-launch climb with descent.
@@ -291,7 +333,11 @@ interceptor_node_relative_imm_ukf:
       turn_radius_cap_factor: 0.8  # binding maneuverability cap (clamped [0.3,1.0] in the node; >1.0 warns+clamps). 1.0 = physics limit; <1 brakes sooner.
       terminal_speed_floor: 12.0    # m/s, floor after both proximity caps; bounded by v_des; 0 disables
       terminal_speed_bbox_threshold: 40.0  # px, current visual evidence required for the floor
-      terminal_speed_los_rate_threshold: 0.15  # rad/s, stable LOS required for the floor
+      # [LESO profile] 0.6 rad/s (was 0.15): the floor needs a LOS rate below this, and an
+      # orbiting target's endgame LOS rate is physically >= v_perp/r - the 0.15 gate never
+      # engaged and the image brake stalled the closure (5.48 m radial miss, AirSim). Binds
+      # both backends.
+      terminal_speed_los_rate_threshold: 0.6  # rad/s, stable LOS required for the floor
       terminal_brake_range: 5.0  # m, inner radius of the close-range lateral-decay ramp (not a speed-profile param)
       terminal_tilt_range: 30.0    # m, below this range the roll clamp AND the speed cap use max_tilt_terminal
       # Vertical-accel slew limit (Fix C/E, AirSim jitter): bounds |da_z/dt| so a monocular z-estimate
@@ -337,10 +383,17 @@ interceptor_node_relative_imm_ukf:
       terminal_arrival_range: 35.0   # m, engagement radius of the arrival laws
       arrival_axial_margin: 0.0   # 1.15     # x, axial cap = margin * max(|v_z|, 2 m/s) * r_xy / |dz|; 0 = cap off
       arrival_axial_floor: 4.0    # m/s, the axial cap never slows the closure below this
-      visual_speed_gain: 600.0    # px*m/s; 0 disables, otherwise image cap = max(floor, gain/bbox_size).
+      # [LESO profile] 2000 px*m/s over an 11 m/s floor (were 600 / 2.6): the image cap is
+      # max(floor, gain/bbox_size), so the closure is no longer braked below the pass speed on
+      # the way in (a 100 px box: 6 -> 20 m/s). Binds both backends.
+      # CAMERA-DEPENDENT: 2000 was calibrated on the AirSim camera, 1536x960 at 72 deg (fx
+      # 1057 px). The real camera (1920x1200 at 71.51 deg, fx 1333 px) puts 1.26x as many pixels
+      # on the same target, so the same gain brakes from 1.26x farther out; 2520 keeps the
+      # simulator's speed profile (the floor is in m/s and does not change).
+      visual_speed_gain: 2520.0   # px*m/s; 0 disables, otherwise image cap = max(floor, gain/bbox_size).
                                   # Calibrated at 1536x960, horizontal FOV 72 deg.
                                   # Also bounds vertical closure by axial speed * abs(dz)/horizontal range.
-      visual_speed_floor: 2.6     # m/s; floors the image cap before the observed terminal floor.
+      visual_speed_floor: 11.0    # m/s; floors the image cap before the observed terminal floor.
                                   # The terminal floor also requires current bbox and LOS evidence.
       capture_range: 0.5          # estimated m; not the test's independent 1 m hit threshold
       dither_amp: 0.1             # m/s^2, lateral observability dither amplitude
@@ -369,8 +422,21 @@ interceptor_node_relative_imm_ukf:
       vel_smooth_tc: 0.25          # s, EMA time constant on the relative-velocity estimate
       gyro_attitude_during_mission: true  # Short-horizon gyro propagation seeded from prelaunch FC attitude;
                                           # avoids acceleration-induced tilt bias during the engagement.
-                                          # Direct-attitude SITL mission overlay sets false to use FC attitude.
-      w_guess: 1.0  # Initial guess for width of the target in meters
+                                          # Direct-attitude SITL mission overlay sets false to use FC attitude
+                                          # (the AirSim mission does so for the imm_ukf backend only; the
+                                          # leso profile keeps it true, as here).
+      # [LESO profile] Freeze the monocular width at w_guess (the AirSim mission's setting).
+      # Left free, w_est converged 0.56..0.81 run to run in AirSim (a 3x r_est scale error) and
+      # mistimed every range-keyed gate; frozen, r_est rides the size channel
+      # (r = focal * w_guess / bbox).
+      freeze_width: true
+      w_guess: 0.8  # m, target width prior. [LESO profile] 1.3 = the AirSim balloon's effective
+                    # visual width (bbox width x range / focal on a recording: 1.26-1.48 m over
+                    # 6-70 m). TARGET- AND CAMERA-SPECIFIC: with freeze_width it IS the range
+                    # scale (r_est / true range = w_guess / the target's effective width), and
+                    # the LESO observer's input scale b0 divides by it - measure the REAL target
+                    # on the real camera the same way before a real flight (formula in the
+                    # header of bench_rig_params.yaml).
 
     # ------------------------------------------------------------------------------------------
     # Radar relay (mid-course guidance)
