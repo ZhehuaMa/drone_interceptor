@@ -169,6 +169,7 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 2. **发射段观测器毒化**: el 测量 0.4s 内摆 ±0.9rad(俯冲翻滚检测离群)→ x2_el 0.6s 内铁轨。修复: 发射检疫(quarantine_s=2.5, 接受帧但冻结观测器)+ 每帧状态跳变硬帽(Δx₂≤0.35rad/s、Δx₃≤1.5rad/s²; K₂·e 单帧原本可达 3.9rad/s)。
 3. **角度通道尖峰**: 尺寸有中值而角度没有——Hampel 直通+替换(3.5σ_MAD, 平滑信号零滞后; 纯中值给快 LOS 加 66ms 滞后、harness 快场景全灭)。
 4. **双剖面架构**: 加固曾静默击穿 harness(orbit_fast 5/5→0/3)——struct/声明默认=热(harness), 冷剖面收敛到 mission 脚本 apply_interceptor_profile 层(部署检测器知识的归属地), yaml 载热值。
+   - **2026-12-07 更新**:yaml 改为载**部署剖面**(用户要求:把 AirSim 任务脚本 `apply_interceptor_profile` 的控制参数同步进 `config/relative_imm_ukf_params.yaml`,真机与仿真同一套;`leso.*` 改 10 个值、新增 6 个键,`controller.max_yaw_rate` / `terminal_speed_los_rate_threshold` / `visual_speed_gain` / `visual_speed_floor`,`estimation.freeze_width` / `w_guess`;相机参数不动;`guidance.backend` 当时仍是 `imm_ukf`,同日稍后用户改为 `leso`,见本条末)。任务脚本对 leso 后端仍写同值,仿真里 leso 各臂的有效参数逐键不变(158 键,与在飞批次落盘的 `interceptor_parameters.yaml` 一致)。harness 的热剖面改由 `prototype/run_scenario.sh` 的 `extra_params` 覆盖层保留。任务脚本带 `imm_ukf` 的那一臂现在也吃到这些 controller/estimation 键(行为变化,未飞过)。**同日续**:用户把 yaml 的 `guidance.backend` 改为 `leso`、相机段改为真机(SC233HGS,1920×1200 / 71.51°),并定下 `imu_bias` 规则(AirSim 全 0、真机用标定值 `[0.0026, -0.0014, 0.0675]`):任务脚本改为自己写节点的 `camera.*`(取自 `--hfov/--img-w/--img-h`,即仿真相机)和 `imu_bias` `[0,0,0]`,leso 设置(含 `standing_start` 声明)改看"生效后端"(yaml 是 leso 时不带标志也按 leso 走);launch 在 `use_simulation:=true` 时把 `imu_bias` 置零;`run_scenario.sh` 的覆盖层另钉 `guidance.backend=imm_ukf`,harness 默认臂不变。遗留:像素单位的参数随相机变——真机焦距 1333 px 对仿真 1057 px,`controller.visual_speed_gain` 2000 要保持同一速度剖面应乘 1.26(约 2520),`estimation.w_guess` 要在真机相机上按真目标重量;`leso.aim_drop_m` 0.20 是仿真评分原点的偏移,真目标是否置 0 未定。
 5. **harness 新增 AirSim 模拟场景**: orbit_5_noisy(乘性尺寸抖动 18%)/orbit_5_spiky(+12% 帧角度尖峰 ±0.35 帧)——噪声调理可在 harness 迭代。
 
 **结果**: harness 全恢复且更优(maneuvering 0.18 / orbit_5 **0.13** / orbit_8 **0.47**, 全命中); AirSim 同命令: 14.55m → {9.29, 7.44} 干净飞完 + 仍有 ~1/3 中段指向发散方差(tau 0.15 激进档中止率更高, 已回退 0.35)。
@@ -1194,3 +1195,35 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 - **跟踪器在悬停交接里不可靠**:触发后头 3 s 会重初始化到别的物体上,或者框逐帧游走 5–11°,导引照单全收后猛滚。节点侧试了两种框门控(速度界、逐帧一致性),前者没用、后者离线回放会误杀验收场景发射瞬态的真框,都已撤掉。分析工具在 `tools/airsim_diag/hover/`。
 - `--face-target` 是可选项,最终形态没有再飞过。
 - 发射段偶发没有地面发射判定(桥在载具静止时因气压计漂移报 IN_AIR):本批 0/12,用户那批 1/12,既有问题。
+
+### P7 续 7(2026-12-07):撞球后“状态异常、无法返航”——仿真器把气球当成一堵墙
+
+**0. 现象(用户报告)**:整批复测里 `user_r1` / `user_r3` 撞球后翻滚下坠,触地后仿真器状态发散(下一帧 367 m/s,随后 1e8 m),返航永不收敛。查真值发现不止这两架:修复前每一次命中都在掉速、翻滚。
+
+**1. 根因(33 架次真值;`tools/airsim_diag/poststrike/striketable.py`,修复前的表存在同目录)**
+
+| | 修复前(13:25 批,15 架) | 修复后(16:06 批,15 架) |
+|---|---|---|
+| 撞前 0.2 s → 撞后 0.1 s 的速度 | 掉 5–15 m/s(17–23 → 7–12 m/s) | −0.2…+1.3 m/s |
+| 0.5 s 内姿态角速度峰值 | 1500–7300 °/s | 35–216 °/s |
+| MISSION 结束时高度(撞时约 53 m) | 8–56 m(下坠 8–46 m) | 50–95 m |
+| 之后 | 6/35 次在 20 s 内到地面,2 次把仿真器撞发散 | 无一架到地面 |
+
+`FastPhysicsEngine::getNextKinematicsOnCollision` 对任何接触都按刚体冲量响应,把被撞物当成静止的无限大质量:偏心接触的杠杆臂项 `I⁻¹(r×n)J` 给出巨大的角速度。气球(`TargetDrone`)因此成了一堵墙。没碰到气球的架次(擦过)只有 100–200 °/s。这是仿真保真度问题,与导引、返航无关:用户早上那批的“RTH FAIL”也是载具摔在发射架旁地面上。
+
+**2. 修复(cosys_airsim,未提交;插件已重编,UE 已重启)**
+- `AirLib/include/physics/FastPhysicsEngine.hpp`:`object_name == "TargetDrone"` 的接触在首次出现时被“消费”(盖时间戳、松开 `SurfaceContact`),并且不进入碰撞响应分支。气球自己的引擎照旧响应接触(被撞离轨道后飞回)。
+- `Unreal/Plugins/AirSim/Source/SimMode/SimModeBase.cpp`(`createVehicleApi`):每个载具 pawn 的根组件 `IgnoreActorWhenMoving(TargetDrone, true)`。这版 UE(5.8)没有 `AActor::MoveIgnoreActors`;不忽略的话引擎不响应时 UE 的扫掠会把 pawn 卡在气球表面。
+- 单测 `AirLibUnitTests/FastPhysicsFrictionTest.hpp` 6 / 6b / 6c(气球接触 = 无冲量、无自旋、无位移;其它物体仍是精确的刚体冲量;停在表面上时的松开与盖章)。关掉规则或删掉松开都会被杀死。
+- 命中判定不依赖碰撞事件(真值最近距离;气球脚本的距离 ≤ 3 m 后备)。
+
+**3. 验证**:`--repeats 3` 整批(16:06)**15/15 命中、15/15 返航、无完成情况异常**。验收 3/3(撞前脱靶中位 0.16 m、最大 0.60 m)、卡扣 3/3(0.24 / 0.24)、快速无锁 3/3(0.22 / 0.24)、用户场景 3/3(0.25 / 0.30)、悬停交接 3/3(0.20 / 0.32)。四场景通过;用户场景未通过只因为 `user_r3` 没有地面发射判定(见遗留)。另加 2 架用户场景单飞(同步 yaml 之后 1 架):命中、RTH 从 64–67 m 高度接管并返回。
+
+**4. 评审**:三视角 + 逐条对抗核查。确认并已修:发散阈值的单测没从下方钉住;降级返航循环没有发散检查、清理还会等 90 s;注释把“摔到地面”说重了。驳回:引擎里“松开表面接触没写 released_* 标记”(无行为后果,注释按建议改了)。两条核查因账户限额没跑完(单测对盖时间戳的覆盖——已补 6c;气球撞离轨道依赖会被轮询清掉的碰撞记录——既有竞态,量过不影响命中)。
+
+**5. 配套(betaflight,未提交)**:批处理的“仿真物理发散”只从本架次起点判定(记录器在任务脚本复位仿真器之前就开始记,上一架发散后的残值曾把两架悬停交接误判);撞前脱靶在没有掉速时取外推的最近点;任务脚本两个返航监督循环见 |v| > 100 m/s 即以“simulator physics diverged”结束,清理时对这种状态直接解锁。
+
+**6. 遗留**
+- **旋转积分器给翻滚注入能量**(触地发散的深层原因):`FastPhysicsEngine` 用速度 Verlet 积分欧拉方程,自旋不在主轴上时每步能量增长(速率 ∝ w_z²),且没有角阻尼;翻滚会跑到光速钳位,下一次触地把 w×r 变成 1e3–1e8 m/s。离线已复现;补丁(≥30 rad/s 的转动能量钳制 + 近水平地面硬撞击,后者不能单独上)和单测在 `tools/airsim_diag/poststrike/blowup/`,未应用,未在实飞验证。
+- **发射段偶发没有地面发射判定**(桥的落地判定在载具静止时因气压高度漂移报 IN_AIR,节点于是不助推、不保持):今日 48 架里 2 架。既有问题;节点加 `launch.force`,或桥侧修判定,需要用户定。
+- 命中后载具继续上冲 15–40 m(brake-to-hold 只保持高度,不阻尼已有的爬升率),返航从 80–95 m 下降要 40 多秒。

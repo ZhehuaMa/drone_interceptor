@@ -193,8 +193,19 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
   gate reaches the observer only through `LesoStack::reset`'s second argument, taken from the landed
   state before that reset). `[LESO-CFG]` in the node log is the effective configuration;
   `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
-- AirSim profile lives in `betaflight/src/test/sitl/airsim_intercept_mission.py`
-  (`apply_interceptor_profile`, plus `--param k=v` overrides).
+- `config/relative_imm_ukf_params.yaml` is the REAL machine's profile since 2026-12-07:
+  `leso.*` and the keys marked `[LESO profile]` are the control parameters the AirSim mission
+  flies, synced from the mission script's `apply_interceptor_profile` (which still writes the
+  same values on top of the yaml - keep them equal; `test_profile_matches_airsim_mission` in
+  `test/leso_params_consistency_test.py` checks it whenever `betaflight/` sits next to the
+  workspace). `camera.*` and `imu_bias` are the vehicle's (real camera intrinsics, calibrated
+  accelerometer bias): the simulator must not inherit either - the AirSim mission writes the
+  simulator camera (`--img-w/--img-h/--hfov`) and `[0, 0, 0]` into the profile it generates,
+  and `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`. Per-run
+  overrides: `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`. ROS-harness
+  scenarios started through `prototype/run_scenario.sh` keep the former hot profile and the
+  `imm_ukf` default arm through that script's `extra_params` overlay (`run_one.sh` and manual
+  launches run the yaml as it is).
 
 ## Build
 

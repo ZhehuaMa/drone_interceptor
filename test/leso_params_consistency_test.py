@@ -10,6 +10,7 @@ Two traps cost whole batches of AirSim flights on 2026-11-20/25:
   cd test && python3 -m unittest leso_params_consistency_test
 """
 
+import ast
 from pathlib import Path
 import re
 import unittest
@@ -20,6 +21,12 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE_CPP = ROOT / "src" / "interceptor_node_relative_imm_ukf.cpp"
 LESO_H = ROOT / "src" / "leso_guidance.h"
 YAML = ROOT / "config" / "relative_imm_ukf_params.yaml"
+# The AirSim mission script, a sibling of this workspace: the profile its batches fly.
+# (One level above the workspace this package is checked out under.)
+MISSION_SCRIPT = ((ROOT.parents[2] if len(ROOT.parents) > 2 else ROOT) / "betaflight" / "src"
+                  / "test" / "sitl" / "airsim_intercept_mission.py")
+LAUNCH = ROOT / "launch" / "launch_relative_imm_ukf.py"
+HARNESS_RUNNER = ROOT / "prototype" / "run_scenario.sh"
 
 # type may nest angle brackets (std::vector<double>)
 DECLARE = re.compile(r'declare_parameter<((?:[^<>]|<[^<>]*>)*)>\s*\(\s*"([^"]+)"\s*,\s*(.*?)\)\s*;', re.S)
@@ -58,6 +65,113 @@ def flatten(node, prefix=""):
             yield from flatten(value, name + ".")
         else:
             yield name
+
+
+def leaves(node, prefix=""):
+    """{(dotted key: value)} of a nested parameter mapping (flatten() yields the names only)."""
+    for key, value in node.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            yield from leaves(value, name + ".")
+        else:
+            yield name, value
+
+
+def _walk(node):
+    """Depth first, in source order."""
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _walk(child)
+
+
+def _params_path(node, aliases):
+    """`params["a"]["b"]`, `params.setdefault("a", {})["b"]` or - through an alias such as
+    `controller = params["controller"]` - `controller["b"]` -> ("a", "b"); None for any other
+    assignment target or receiver."""
+    keys = []
+    while isinstance(node, ast.Subscript):
+        if not (isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)):
+            return None
+        keys.append(node.slice.value)
+        node = node.value
+    created = None
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setdefault" and node.args
+            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+        created, node = node.args[0].value, node.func.value
+    if isinstance(node, ast.Name) and node.id == "params":
+        prefix = ()
+    elif isinstance(node, ast.Name) and node.id in aliases:
+        prefix = aliases[node.id]
+    else:
+        return None
+    return prefix + ((created,) if created else ()) + tuple(reversed(keys))
+
+
+def _constant(node, env):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_constant(item, env) for item in node.elts]
+    if isinstance(node, ast.Name):
+        return env[node.id]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+        return _constant(node.left, env) - _constant(node.right, env)
+    raise ValueError("decided at run time")
+
+
+def mission_profile(source):
+    """What airsim_intercept_mission.py's apply_interceptor_profile writes into the node's
+    parameters as a constant, read from its source (the module needs the simulator to import):
+    every constant `params[...] = ...` - also through params.setdefault(...) and through an
+    alias such as `controller = params["controller"]` - in source order, so a later assignment
+    wins, as at run time, plus the dictionary it updates `leso` with. What the CLI decides is not
+    a constant and is left out. {dotted key: value}."""
+    tree = ast.parse(source)
+    constants, aliases = {}, {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            try:
+                constants[statement.targets[0].id] = _constant(statement.value, constants)
+            except (AttributeError, KeyError, ValueError):
+                pass
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "apply_interceptor_profile")
+    writes = []
+    for node in _walk(function):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if isinstance(node.targets[0], ast.Name):          # an alias of a branch of params
+                path = _params_path(node.value, aliases)
+                if path is not None:
+                    aliases[node.targets[0].id] = path
+                continue
+            path = _params_path(node.targets[0], aliases)
+            if path is None:
+                continue
+            try:
+                writes.append((node.lineno, ".".join(path), _constant(node.value, constants)))
+            except (KeyError, ValueError):
+                pass          # decided by the CLI (v_des, --target-width, the backend, ...)
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "update" and node.args and isinstance(node.args[0], ast.Dict)
+              and "leso" in ast.unparse(node.func.value)):
+            try:
+                writes += [(node.lineno, "leso." + key.value, _constant(value, constants))
+                           for key, value in zip(node.args[0].keys, node.args[0].values)]
+            except (AttributeError, KeyError, ValueError):
+                pass          # a value decided at run time: nothing to compare
+    profile = {}
+    for _, name, value in sorted(writes, key=lambda write: write[0]):
+        profile[name] = value
+    return profile
+
+
+def harness_overlay():
+    """{key: raw text} of the HOT_PROFILE the ROS-harness runner prepends to extra_params."""
+    assignment = re.search(r'^HOT_PROFILE="(.*?)"\n', HARNESS_RUNNER.read_text(), re.M | re.S)
+    if assignment is None:
+        return None
+    return dict(item.split("=", 1) for item in assignment.group(1).replace("\\\n", "").split(","))
 
 
 class LesoParamsConsistencyTest(unittest.TestCase):
@@ -203,6 +317,87 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertGreater(d["N_ldot_hi"], d["N_ldot_lo"])
         self.assertGreater(d["eta_atten_hi"], d["eta_atten_lo"])
         self.assertGreater(d["b0_ff_gate"], 0.0)
+
+    # What the AirSim mission writes that is not a profile value: decided per run (a scripted
+    # hover handover) or a diagnostics stream for the recorder.
+    MISSION_ONLY = ("controller.standing_start", "leso.debug_topic")
+
+    def test_profile_matches_airsim_mission(self):
+        """The real machine and the AirSim simulator fly one set of control parameters
+        (2026-12-07): the profile's leso.* and [LESO profile] keys are what the AirSim mission's
+        apply_interceptor_profile writes for a leso run. The mission script still writes the same
+        values on top of this file, so a simulator flight hides a divergence between the two -
+        this is what catches one. The simulator's sensors are the exception: its IMU is bias-free,
+        so the mission zeroes imu_bias instead of inheriting the real machine's calibration."""
+        if not MISSION_SCRIPT.is_file():
+            self.skipTest(f"{MISSION_SCRIPT} not found: the AirSim mission script sits next to "
+                          "the workspace")
+        mission = mission_profile(MISSION_SCRIPT.read_text())
+        for name in self.MISSION_ONLY:
+            self.assertIn(name, mission, f"{name}: the mission no longer sets it - drop it from MISSION_ONLY")
+        self.assertEqual(mission.get("imu_bias"), [0.0, 0.0, 0.0],
+                         "the simulator's IMU is bias-free: the AirSim mission must zero the real "
+                         "machine's imu_bias, whatever this file carries")
+        self.assertNotIn("controller.v_des", mission, "a CLI-decided value must not be read as a constant")
+        params = dict(leaves(yaml.safe_load(YAML.read_text())
+                             ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
+        compared = 0
+        for name, value in sorted(mission.items()):
+            if name in self.MISSION_ONLY or name == "imu_bias":
+                continue
+            self.assertIn(name, params, f"{name}: the AirSim mission sets it, the profile does not carry it")
+            self.assertIs(type(params[name]), type(value), f"{name}: parameter type")
+            self.assertEqual(params[name], value,
+                             f"{name}: profile {params[name]!r} != AirSim mission {value!r}")
+            compared += 1
+        self.assertIn("leso.wo", mission)
+        self.assertIn("controller.max_yaw_rate", mission)
+        self.assertGreaterEqual(compared, 20, f"only {compared} mission values were compared with the profile")
+        self.assertGreaterEqual(sum(name.startswith("leso.") for name in mission), 10,
+                                "the parser found too little of the mission's leso block")
+
+    def test_simulation_launch_zeroes_the_imu_bias(self):
+        """use_simulation:=true - what every ROS-harness entry point passes to the launch file -
+        must not subtract the real machine's accelerometer calibration from the harness's
+        bias-free IMU: the launch zeroes imu_bias for a simulation launch, and only for one."""
+        tree = ast.parse(LAUNCH.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "_simulation_overrides")
+        namespace = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(LAUNCH), "exec"), namespace)
+        overrides = namespace["_simulation_overrides"]
+        for raw in ("true", "True", "TRUE", "1"):
+            self.assertEqual(overrides(raw), {"imu_bias": [0.0, 0.0, 0.0]}, raw)
+        for raw in ("False", "false", "0", ""):
+            self.assertEqual(overrides(raw), {}, raw)
+        setup = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == "_launch_setup")
+        # wired in: from the launch argument, ahead of the fixed overrides and of extra_params
+        self.assertIn("_simulation_overrides(LaunchConfiguration('use_simulation').perform(context))",
+                      ast.unparse(setup))
+
+    def test_harness_overlay_names_declared_parameters(self):
+        """prototype/run_scenario.sh keeps the ROS harness on its former hot profile through a
+        hand-written extra_params overlay. A key the node does not declare would be dropped
+        silently by the node, so every overlay key must be declared; its leso.* values are the
+        node's declared defaults, which is what the harness ran before the profile carried the
+        deployed values; and it holds the harness's default arm on imm_ukf (the profile's
+        backend is the real machine's choice)."""
+        overlay = harness_overlay()
+        self.assertIsNotNone(overlay, "HOT_PROFILE is no longer defined in prototype/run_scenario.sh")
+        decl = declared()
+        self.assertEqual(sorted(key for key in overlay if key not in decl), [],
+                         "overlay keys the node never declares (silently ignored)")
+        for key, text in overlay.items():
+            if not key.startswith("leso."):
+                continue
+            kind, default = decl[key]
+            if kind == "bool":
+                self.assertEqual(text, default.strip(), f"{key}: overlay {text} != declared default {default}")
+            else:
+                self.assertAlmostEqual(float(text), float(default.rstrip("f")), places=9,
+                                       msg=f"{key}: overlay {text} != declared default {default}")
+        self.assertEqual(overlay.get("guidance.backend"), "imm_ukf")
 
 
 if __name__ == "__main__":
