@@ -621,6 +621,71 @@ namespace
             require(near(boosting.last_debug_.a_z_final, 4.0 * 9.80665 * std::cos(42.8 * kDeg) - 9.80665),
                     "during the boost the vertical command is the boost's, not the guidance's");
         }
+
+        // ---- 6. a standing start (a hover handover): the from-rest lateral laws, none of the boost ---
+        {
+            auto tick = [](AdvancedHybridController& c, const Inputs& in, int k) {
+                return c.compute_control(
+                    in.R, in.az_bore, in.los_az_err, in.r_est, in.v_est, in.los_el, k * kDt,
+                    in.v_fwd_body, in.bbox, in.v_z, 0.0, in.los_rate, in.a_own, in.boresight_el,
+                    false, false, in.leso, in.v_own);
+            };
+            // a craft at rest at its first tick, no lateral demand: the ground launch's boost
+            // would own this tick (4 g along the body axis)
+            Inputs rest = launch_tick(0, 0.0, 60.0, 0.0);
+            rest.v_own.setZero();
+            rest.v_z = 0.0;
+            rest.v_fwd_body = 0.0;
+            AdvancedHybridController airborne = flight_controller();
+            const std::vector<double> a0 = tick(airborne, rest, 0);
+            AdvancedHybridController launched = launch_controller();
+            require(near(tick(launched, rest, 0)[0], 4.0 * 9.80665),
+                    "reference: the ground launch's first tick is the boost's");
+            AdvancedHybridController standing = flight_controller();
+            standing.set_launch_boost(4.0, 5.0, 2.0);     // configured, as it is on the vehicle
+            standing.begin_standing_start();
+            require(standing.ground_launch(), "a standing start latches the from-rest gate");
+            require(!standing.launch_armed(), "a standing start arms no boost");
+            require(launched.launch_armed(), "reference: begin_ground_launch arms it");
+            const std::vector<double> s0 = tick(standing, rest, 0);
+            require(s0 == a0, "with no lateral demand a standing start's first tick is an airborne mission's, "
+                              "command for command: the boost is not behind it");
+            require(!standing.launch_armed() && !standing.launch_released() && !standing.launch_stalled(),
+                    "the first tick starts no boost and leaves no launch verdict");
+            // ...and none starts later: over the whole 4 s engagement, with the quarantine law
+            // switched off, a standing start IS the airborne engagement, value for value
+            standing.set_ground_launch_pn(false);
+            for (int k = 1; k < kTicks; ++k) {     // `airborne` ran the same first tick above
+                const Inputs in = engagement(k);
+                const std::vector<double> a = tick(airborne, in, k);
+                const std::vector<double> s = tick(standing, in, k);
+                require(a == s, "controller.ground_launch_pn off: a standing start must be the airborne engagement");
+            }
+            require(!standing.launch_armed() && !standing.launch_released() && !standing.launch_stalled(),
+                    "a standing start never runs the boost: nothing armed, no verdict, not at the timeout either");
+            standing.reset_dynamic_state();
+            require(!standing.ground_launch(), "the gate must clear with the other launch state");
+            // the law itself, from rest: N (the observer's, unscheduled) x the PN speed floored at
+            // v_pn_ref x LOS rate - what a ground launch commands once its boost is over
+            AdvancedHybridController from_rest = flight_controller();
+            from_rest.set_launch_boost(4.0, 5.0, 2.0);
+            from_rest.begin_standing_start();
+            require(near(lateral_command(from_rest, launch_tick(40, 0.0, 60.0, 0.05)),
+                         5.0 * 12.0 * 0.05 + dither(t_last)),
+                    "a standing start at rest commands N x v_pn_ref x LOS rate");
+            AdvancedHybridController moving = flight_controller();
+            moving.set_launch_boost(4.0, 5.0, 2.0);
+            moving.begin_standing_start();
+            require(near(lateral_command(moving, launch_tick(40, 16.0, 60.0, 0.05)),
+                         5.0 * 16.0 * 0.05 + dither(t_last)),
+                    "...and N x its own closing speed x LOS rate once it is faster than v_pn_ref");
+            AdvancedHybridController last = flight_controller();
+            last.set_launch_boost(4.0, 5.0, 2.0);
+            last.begin_standing_start();
+            const double legacy = legacy_n_eff(60.0) * 12.0 * 0.05 + dither(t_last);
+            require(lateral_command(last, launch_tick(40, 0.0, 60.0, 0.05)) > legacy,
+                    "the former law (what an airborne mission runs) under-commands a craft at rest");
+        }
     }
 }
 #endif

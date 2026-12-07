@@ -263,10 +263,10 @@ public:
     double launch_axis_speed_ = 0.0;     // m/s, ownship speed along the launch axis at the last boost tick
     bool   launch_stalled_ = false;      // the boost ran out of time with nothing showing the latch open:
                                          // neither the accelerometer above its threshold, nor the craft at the fallback speed
-    // This mission began with a ground launch (latched by begin_ground_launch, cleared with the
-    // other launch state): the ground-launch-only guidance branches - today the legacy lateral
-    // law's form during the observer's launch quarantine - apply to it, and to nothing that
-    // starts in the air.
+    // This mission began from rest: on the launcher (latched by begin_ground_launch) or hovering
+    // (latched by begin_standing_start); cleared with the other launch state. The from-rest
+    // guidance branches - today the legacy lateral law's form during the observer's launch
+    // quarantine - apply to it, and to nothing that starts in the air moving.
     bool   ground_launch_ = false;
     // ...and the switch for that branch (controller.ground_launch_pn). Off = the former law everywhere.
     bool   ground_launch_pn_ = true;
@@ -433,6 +433,8 @@ public:
         launch_release_debounce_ = debounce;
     }
     bool launch_boost_active() const { return launch_active_; }
+    // the boost is armed for this mission (waiting for its first tick, or running)
+    bool launch_armed() const { return launch_pending_ || launch_active_; }
     // the boost ended on the accelerometer: the craft is off the latch (cleared with the other launch state)
     bool launch_released() const { return launch_released_; }
     // the last body-axis acceleration the boost saw (m/s^2; NaN without an accelerometer reading)
@@ -449,6 +451,18 @@ public:
         launch_pending_ = true; launch_active_ = false; launch_att_captured_ = false; launch_stalled_ = false;
         launch_release_since_t_ = -1.0; launch_released_ = false; launch_axis_accel_ = std::numeric_limits<double>::quiet_NaN();
         launch_axis_accel_lo_ = std::numeric_limits<double>::quiet_NaN(); launch_axis_accel_hi_ = std::numeric_limits<double>::quiet_NaN();
+        ground_launch_ = true;
+    }
+    // A standing start that is not a ground launch: the craft is airborne and at rest when the
+    // mission triggers (a handover from an RC takeoff; the node's controller.standing_start).
+    // Nothing of the boost - the craft is already flying, the guidance owns it from its first
+    // tick - but the mission has a ground launch's first seconds: the target's lateral motion
+    // against a craft that has yet to build speed. Latches the from-rest lateral laws only
+    // (the quarantine law of the legacy path, controller.ground_launch_pn; the observer's
+    // azimuth floors come from the node passing the same verdict to LesoStack::reset).
+    void begin_standing_start() {
+        launch_pending_ = false; launch_active_ = false; launch_att_captured_ = false; launch_stalled_ = false;
+        launch_release_since_t_ = -1.0; launch_released_ = false;
         ground_launch_ = true;
     }
     // true once a ground launch has been started for this mission (cleared with the other launch state)
@@ -681,6 +695,9 @@ public:
         // 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights)
         // without. (First tried against the former boost's 5.1 s engagements: 1.3 m misses to
         // 1.0 m, no hits.)
+        // The same law runs for a standing start off a hover (controller.standing_start, 2026-12-07):
+        // a target crossing at full speed while the craft is still building speed is that ground
+        // launch's first seconds without its tray.
         const bool launch_pn = ground_launch_ && ground_launch_pn_ && leso.backend &&
                                v_own_world.allFinite() && e_los_xy.allFinite();
         const double vc_h = launch_pn ? std::max(0.0, v_own_world.head<2>().dot(e_los_xy)) : 0.0;

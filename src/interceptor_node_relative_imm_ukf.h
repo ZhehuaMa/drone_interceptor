@@ -396,6 +396,12 @@ private:
     // Latest landed state from the bridge (guarded by odom_mtx_); stale/unknown = airborne.
     uint8_t landed_state_ = mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED;
     double landed_state_t_ = -1.0;
+    // A mission triggered in the air starts from rest (controller.standing_start): an RC takeoff
+    // and hover handover. Declared, not measured - the node carries no velocity before the
+    // trigger - so it must be off wherever missions start in the air moving. A ground launch
+    // (landed state ON_GROUND) takes precedence over it, and it needs the leso backend (the
+    // from-rest laws are the observer's).
+    bool   standing_start_ = false;
     // Ground-launch boost configuration (launch.* params; the profile's values).
     bool   launch_enable_ = true;
     double launch_thrust_g_ = 4.0;

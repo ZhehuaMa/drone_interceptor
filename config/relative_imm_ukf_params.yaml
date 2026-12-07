@@ -39,8 +39,9 @@ interceptor_node_relative_imm_ukf:
       d_ff_gain: 0.0
       att_eta_on: 0.5          # 1/s: normal-channel authority ramps 0.15 -> 1 as the
       att_eta_tau: 0.5         #   EMA'd optical expansion rises to this (scale-free)
-      # Ground launch only (a mission that began on the launcher; the node tells the observer at
-      # the mission's reset), azimuth channel. A craft held on its launch attitude until it is
+      # From rest only (a mission that began on the launcher, or hovering - controller.standing_start;
+      # the node tells the observer at the mission's reset), azimuth channel. A craft held on its
+      # launch attitude until it is
       # free has the target's lateral motion against it from its first free tick: with the two
       # schedules above the cross-track error of a 3 m/s orbit grows to 5.9 m by t+3.6 s (the
       # quarantine law under-commands, then the authority ramps up from 15 %) and is worked off
@@ -120,6 +121,15 @@ interceptor_node_relative_imm_ukf:
       # AirSim 2026-12-03 (rigid latch): 0 +-0.04 m/s^2 on the latch for 0.45 s at a commanded 4 g,
       # then 1.7 / 7.2 m/s^2 on consecutive IMU frames; the boost ended 17-22 ms after the latch
       # opened. 0 = detector off (exit_speed alone ends the boost).
+      # AirSim 2026-12-07, unlatched tray (the bridge ramps the throttle over 1 s, so the axial
+      # acceleration climbs at ~43 m/s^3 once the craft is free): 2.0 is crossed 0.25 s after the
+      # mission starts, 5.0 at 0.32 s. With 0.1 s of debounce on top, 5.0 / 0.1 kept the craft in
+      # its mounted attitude until 0.42 s instead of 0.27 s: 1.7 m/s more exit speed, and over the
+      # target 0.5 s earlier with the same climb behind it - 0.3-1.6 m low in 3 passes of 4
+      # (interleaved, same simulator). With 2.0 / 0.02: 3 of 3 on target, 0.02-0.17 m from centre
+      # (and 3 of 3, 0.24-0.28 m, with controller.arrival_axial_margin on). Raise either only from
+      # a bench recording of the held craft - and if the boost ever runs long again, that cap is
+      # what keeps the pass on the target (4 of 4 with the 0.42 s boost).
       release_accel: 2.0
       # s, release_accel must persist this long (control-tick resolution, must be < max_duration):
       # one vibration spike is not a release; a ring is not, only if its positive half-wave is
@@ -197,13 +207,22 @@ interceptor_node_relative_imm_ukf:
       # braking on a stable approach; estimates of current target motion can still aid guidance.
       v_des: 20.0  # m/s, ceiling for both cruise and the terminal floor
       use_imu_axial_speed: true   # Short-horizon IMU speed aiding; no odometry input
-      # Ground launch only (a mission that began on the launcher): while the observer is still in
-      # its launch quarantine the former lateral law runs with the observer's navigation constant
+      # From rest only (a mission that began on the launcher, or hovering - standing_start below):
+      # while the observer is still in its launch quarantine the former lateral law runs with the
+      # observer's navigation constant
       # and the craft's own closing speed (floored at v_pn_ref). Its two schedules (N_eff 2.0 beyond
       # 50 m, v_pn_ref) were tuned for a tray launch with an early pitch-over; they let the
       # cross-track error of a 3 m/s orbit grow for another second after the craft is free. AirSim 2026-12-03, latch-only boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights) without.
       # false = the former law.
       ground_launch_pn: true
+      # A mission triggered in the air FROM REST (RC takeoff, hover handover) gets the same
+      # from-rest lateral settings - this quarantine law and the observer's two floors
+      # (leso.ground_launch_*_az above) - without the launch boost: the craft is already flying,
+      # but a target crossing while it has yet to build speed is a ground launch's first seconds
+      # without its tray. Declared, not measured (the node carries no velocity before the
+      # trigger): leave it false wherever missions start in the air MOVING. A ground launch
+      # (landed state ON_GROUND at the trigger) takes precedence.
+      standing_start: false
       target_axial_feedforward_limit: 3.0  # m/s, optional IMU+UKF target-speed compensation;
                                            # reject estimates outside +/-limit instead of clipping.
                                            # 0 disables; common hover/orbit profile uses 3.
@@ -304,6 +323,16 @@ interceptor_node_relative_imm_ukf:
       #      (deep far-side launches at 14-17 m/s still passed 2 m low with (1) alone);
       #      floored at arrival_axial_floor, dies out as dz -> 0. terminal_arrival_margin = 0
       #      disables both laws; arrival_axial_margin = 0 disables only this cap.
+      #      Off since 2026-11-30 (in the acceptance geometry there was no accuracy to gain -
+      #      0.150 against 0.164 m - for 2 m/s and 0.15-0.18 s of pass), still off after
+      #      2026-12-07. It is the remedy when a launch runs long: with the release detected
+      #      0.15 s late (launch.release_* 5.0 / 0.1) the acceptance passes went 0.3-1.6 m low
+      #      with it off (3 flights of 4) and stayed 0.02-0.24 m from centre with it on (4 of 4,
+      #      interleaved). With a prompt release it only costs: 0.17 m of miss in the acceptance
+      #      geometry (median 0.26 against 0.09 m, 0.15 m high) and 0.9-1.4 s of pass time in the
+      #      60 m/s scenarios (t+7.5 / t+8.1 s against t+6.6 / t+6.8 s). Keep the release prompt
+      #      rather than lean on the cap.
+      #      1.0 starved the endgame closure and left ~0.85 m of horizontal shortfall at the pass.
       terminal_arrival_margin: 1.4   # was 1.4;  x, arrival vertical-speed margin over dz/t_go
       terminal_arrival_range: 35.0   # m, engagement radius of the arrival laws
       arrival_axial_margin: 0.0   # 1.15     # x, axial cap = margin * max(|v_z|, 2 m/s) * r_xy / |dz|; 0 = cap off

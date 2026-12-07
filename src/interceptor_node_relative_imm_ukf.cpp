@@ -229,6 +229,10 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // the craft's own closing speed (the former schedules were tuned for a tray launch with an
     // early pitch-over). Off = the former law.
     this->declare_parameter<bool>("controller.ground_launch_pn", true);
+    // A mission triggered in the air starts from rest (RC takeoff, hover handover): the same
+    // lateral laws as a ground launch, without the boost. Off = every airborne mission keeps the
+    // former law (it must be off wherever missions start in the air moving).
+    this->declare_parameter<bool>("controller.standing_start", false);
     this->declare_parameter<double>("controller.target_axial_feedforward_limit", 0.0);
     this->declare_parameter<double>("controller.K_apn", 0.8);
     this->declare_parameter<double>("controller.K_apn_max_range", 40.0);
@@ -492,6 +496,7 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         this->get_parameter("controller.dither_min_range").as_double(),
         this->get_parameter("controller.dither_max_bbox").as_double());
     controller_->set_ground_launch_pn(this->get_parameter("controller.ground_launch_pn").as_bool());
+    standing_start_ = this->get_parameter("controller.standing_start").as_bool();
     launch_enable_ = this->get_parameter("launch.enable").as_bool();
     launch_thrust_g_ = this->get_parameter("launch.thrust_g").as_double();
     launch_release_accel_ = this->get_parameter("launch.release_accel").as_double();
@@ -682,14 +687,14 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         RCLCPP_INFO(this->get_logger(),
             "[LESO-CFG] wo=%.2f N=%.2f N_low=%.2f ldot=[%.2f,%.2f] tau=%.3f dead=%.4f alat=%.1f "
             "apn=%.2f qrn=%.2f estLos=%d vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
-            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f "
+            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d stand=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f "
             "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f",
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
             p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
             p.sft_bpx_on, p.att_eta_on, p.atten_floor,
             p.ground_launch_att_floor_az, p.ground_launch_atten_floor_az,
-            (int)this->get_parameter("controller.ground_launch_pn").as_bool(),
+            (int)this->get_parameter("controller.ground_launch_pn").as_bool(), (int)standing_start_,
             (int)this->get_parameter("estimation.gyro_attitude_during_mission").as_bool(),
             this->get_parameter("estimation.w_guess").as_double(),
             (int)this->get_parameter("estimation.freeze_width").as_bool(), leso_yaw_ff_gain_,
@@ -2194,9 +2199,11 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         if (controller_) controller_->reset_dynamic_state();
         // Ground launch? The bridge's debounced landed detector says ON_GROUND at the trigger:
         // the mission starts from the launcher, so the launch boost is armed below and the
-        // ground-launch lateral settings apply - the observer's azimuth floors from this reset
-        // on, the controller's quarantine law from begin_ground_launch(). Absent/stale state (sim
-        // harness, missing feed) leaves the mission an airborne one.
+        // from-rest lateral settings apply - the observer's azimuth floors from this reset on,
+        // the controller's quarantine law from begin_ground_launch(). A mission triggered in
+        // the air with controller.standing_start starts from rest too (a handover from an RC
+        // takeoff): the same lateral settings, no boost. Absent/stale state (sim harness,
+        // missing feed) leaves the mission an airborne one.
         bool ground_launch = false;
         if (launch_enable_ && controller_) {
             uint8_t landed;
@@ -2210,9 +2217,13 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
             ground_launch = landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND &&
                             landed_t > 0.0 && now_s - landed_t < 1.0;
         }
+        // The from-rest laws are the observer's: with another backend none of them would run, and
+        // then this is not a standing start (the log line is the flights' verdict on it).
+        const bool standing_start = standing_start_ && leso_backend_ && !ground_launch;
+        const bool from_rest = ground_launch || standing_start;
         {
             std::lock_guard<std::mutex> ll(leso_mtx_);
-            leso_.reset(this->get_clock()->now().seconds(), ground_launch);
+            leso_.reset(this->get_clock()->now().seconds(), from_rest);
             last_leso_step_t_ = -1.0;
             leso_dbg_ = leso::LesoOutput();
             leso_raw_valid_ = false;
@@ -2301,6 +2312,11 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
                     "(thrust %.2f g along the body axis until the climb rate or the speed along the launch "
                     "axis reaches %.1f m/s, or %.1f s; latch release detection is off)",
                     launch_thrust_g_, launch_exit_speed_, launch_max_duration_);
+        } else if (standing_start) {
+            controller_->begin_standing_start();
+            RCLCPP_INFO(this->get_logger(),
+                "Standing start (triggered in the air, controller.standing_start): from-rest lateral "
+                "laws, no launch boost");
         }
         transition_to_state(MissionState::INITIALIZING, "Mission launch command");
         publish_mission_state(true);
