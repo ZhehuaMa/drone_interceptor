@@ -125,10 +125,58 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertIn("ground_launch_ = ground_launch;", stack)
         # the gate: one reset call, carrying the verdict; the boost is armed on the same verdict
         self.assertEqual(re.findall(r'leso_\.reset\([^;]*\);', node),
-                         ["leso_.reset(this->get_clock()->now().seconds(), ground_launch);"])
+                         ["leso_.reset(this->get_clock()->now().seconds(), from_rest);"])
         self.assertRegex(node, r'if \(ground_launch\) \{\s*controller_->begin_ground_launch\(\);')
         self.assertLess(node.index("ground_launch = landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND"),
                         node.index("leso_.reset("), "the landed-state verdict must be taken before the observer reset")
+        self.assertLess(node.index("leso_.reset("), node.index("controller_->begin_ground_launch();"),
+                        "the controller's gate must be latched after the observer's reset (reset_dynamic_state above clears it)")
+
+    def test_standing_start(self):
+        """controller.standing_start (2026-12-07): a mission triggered in the air from rest (an RC
+        takeoff and hover handover) gets the from-rest lateral settings - the observer's two floors
+        through the same reset argument, the controller's quarantine law through
+        begin_standing_start - and never the boost. Declared, not measured: the node has no
+        velocity before the trigger. A ground launch takes precedence over it."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        header = (ROOT / "src" / "interceptor_node_relative_imm_ukf.h").read_text()
+        controller = (ROOT / "src" / "advanced_hybrid_controller.h").read_text()
+        self.assertIn("controller.standing_start", decl)
+        self.assertEqual(decl["controller.standing_start"][0], "bool")
+        self.assertEqual(as_number(decl["controller.standing_start"][1]), 0.0,
+                         "off by default: a profile that omits the key keeps the former airborne law")
+        self.assertIn('standing_start_ = this->get_parameter("controller.standing_start").as_bool();', node)
+        self.assertRegex(header, r"bool\s+standing_start_ = false;")
+        # the verdict: never on top of a ground launch
+        self.assertEqual(node.count("const bool standing_start = standing_start_ && leso_backend_ && !ground_launch;"), 1,
+                         "the verdict needs the leso backend: without it none of the from-rest laws runs")
+        self.assertEqual(node.count("const bool from_rest = ground_launch || standing_start;"), 1)
+        self.assertIn("launch_boost_armed_ = true;", node.split("if (ground_launch) {", 1)[1].split("} else if (standing_start) {", 1)[0],
+                      "the boost is armed by the ground-launch branch alone")
+        self.assertRegex(node, r'\} else if \(standing_start\) \{\s*controller_->begin_standing_start\(\);')
+        self.assertEqual(node.count("controller_->begin_standing_start();"), 1)
+        # ...and arms nothing: the boost's arming and the ground launch's latch each exist once, in
+        # the ground-launch branch
+        self.assertEqual(node.count("launch_boost_armed_ = true;"), 1)
+        self.assertEqual(node.count("controller_->begin_ground_launch();"), 1)
+        standing_branch = node.split("} else if (standing_start) {", 1)[1].split("transition_to_state(MissionState::INITIALIZING", 1)[0]
+        self.assertEqual(standing_branch.count("launch_boost_armed_ = true;"), 0,
+                         "the standing-start branch must not arm the boost")
+        self.assertEqual(standing_branch.count("controller_->begin_ground_launch();"), 0,
+                         "the standing-start branch must not latch a ground launch")
+        ground_branch = node.split("if (ground_launch) {", 1)[1].split("} else if (standing_start) {", 1)[0]
+        self.assertEqual(ground_branch.count("launch_boost_armed_ = true;"), 1,
+                         "the ground-launch branch alone arms the boost")
+        # the controller: the gate without the boost - nothing latches the boost's pending flag
+        body = controller[controller.index("void begin_standing_start()"):]
+        body = body[:body.index("\n    }")]
+        self.assertIn("ground_launch_ = true;", body, "the standing start must latch the from-rest gate")
+        self.assertNotIn("launch_pending_ = true", body, "a standing start must not arm the boost")
+        self.assertIn("launch_pending_ = false;", body)
+        self.assertIn("launch_active_ = false;", body)
+        self.assertEqual(controller.count("launch_pending_ = true;"), 1,
+                         "only begin_ground_launch arms the boost")
 
     def test_launch_defaults_equal_profile(self):
         """launch.*: the node's declared defaults are the profile's values - they are what runs when

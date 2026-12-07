@@ -57,14 +57,22 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   (the hold, the fallback exits), `test/controller_rail_exit_test.cpp` (bit identity of an airborne
   engagement, of the boost without an accelerometer reading and of the observer stack against a
   table recorded from commit 948629b, plus the ground-launch-only guidance branches).
-- **Ground-launch-only lateral settings** - for a mission that began on the launcher, which the node
-  decides at the trigger from the landed state; nothing that starts in the air gets them:
+- **From-rest lateral settings** - for a mission that began from rest: on the launcher, which the
+  node decides at the trigger from the landed state, or hovering, which is declared with
+  `controller.standing_start` (an RC takeoff and hover handover; the node carries no velocity before
+  the trigger, so it cannot see rest for itself - off wherever missions start in the air moving, and
+  it does nothing without the leso backend). A ground launch takes precedence over it, and it never
+  arms the boost (`begin_standing_start` latches the gate only): with it an airborne trigger logs
+  `Standing start (triggered in the air ...)`. The three settings:
   `controller.ground_launch_pn` (the legacy lateral law during the observer's launch quarantine at
   the observer's navigation constant and the craft's own closing speed) and
   `leso.ground_launch_att_floor_az` / `leso.ground_launch_atten_floor_az` (the observer's azimuth
   channel without the 15 % authority start and the 0.4 close floor; handed over with
-  `LesoStack::reset(t, ground_launch)`). Pre-strike miss median 0.12 m against 0.33 m without
-  (2026-12-03, latch launches). All three off = the former law everywhere.
+  `LesoStack::reset(t, from_rest)`). Pre-strike miss median 0.12 m against 0.33 m without
+  (2026-12-03, latch launches). Hover handover into a 20 m orbit at 5 m/s engaged at the orbit's
+  far point (2026-12-07, interleaved): 3 of 3 hits, lateral offset median 0.24 m, miss median 0.34 m,
+  against 2 of 3, 0.85 m, 0.89 m with the former airborne law. All three off = the former law
+  everywhere. Tests: `test/controller_rail_exit_test.cpp` section 6, `test_standing_start`.
 - **Observability dither close-gates** (3 conditions, ALL must hold to dither): estimated range >
   `controller.dither_min_range`; bbox < `controller.dither_max_bbox` px (direct observable,
   immune to the (W, range) scale error that blinds the range gate — a large bbox = good size-SNR /
