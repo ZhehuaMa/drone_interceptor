@@ -11,6 +11,7 @@ Two traps cost whole batches of AirSim flights on 2026-11-20/25:
 """
 
 import ast
+import math
 from pathlib import Path
 import re
 import shutil
@@ -189,7 +190,6 @@ def harness_runner_tokens(scenario, caller=()):
                               check=True, timeout=30).stdout.splitlines()
 
 
-
 class LesoParamsConsistencyTest(unittest.TestCase):
     def test_declared_defaults_equal_struct_defaults(self):
         """Every LesoParams member that is also a declared parameter must share the default:
@@ -341,8 +341,9 @@ class LesoParamsConsistencyTest(unittest.TestCase):
     # (2026-12-07, the user's values): the mission must still write the simulator's own value for
     # each, so that the real one never reaches a simulator flight.
     REAL_MACHINE_ONLY = {
-        "controller.visual_speed_gain": "px*m/s: the image cap per pixel scales with the camera's focal length",
         "estimation.w_guess": "the target's effective visual width: the AirSim balloon's there, the real target's here",
+        "leso.aim_drop_m": "where the hit point sits below the box centre: 0.20 for the balloon the simulator scores "
+                           "at its pawn origin (user, 2026-12-08: 0.1 for the real target)",
     }
 
     def test_profile_matches_airsim_mission(self):
@@ -385,6 +386,36 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertGreaterEqual(compared, 20, f"only {compared} mission values were compared with the profile")
         self.assertGreaterEqual(sum(name.startswith("leso.") for name in mission), 10,
                                 "the parser found too little of the mission's leso block")
+
+    def test_image_speed_cap_is_camera_and_target_independent(self):
+        """controller.visual_speed_slope (2026-12-08, at the user's request that the per-pixel
+        gain be computed instead of hand-scaled) is the image cap per metre of range
+        ((m/s)/m). The node derives the per-pixel gain from the camera it runs on and the
+        width prior (image_speed_gain_px: slope x focal x width), so one tuning serves the
+        simulator and the real machine. Until then a value calibrated on the simulator camera
+        (2000 px*m/s) had been carried to this camera and target by the focal ratio alone
+        (2520), which left the cap 1.6x the simulator's against a 0.8 m target."""
+        params = dict(leaves(yaml.safe_load(YAML.read_text())
+                             ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
+        slope = params["controller.visual_speed_slope"]
+        self.assertGreater(slope, 0.0, "the image cap is given as a slope")
+        self.assertEqual(params["controller.visual_speed_gain"], 0.0,
+                         "ignored while the slope is set: keep it 0, so that nobody tunes a dead value")
+        # the slope is the AirSim calibration in physical units: 2000 px*m/s on the simulator
+        # camera (1536x960 at 72 deg) for its 1.3 m balloon, bit-exactly as the node derives it
+        focal_sim = (1536 / 2.0) / math.tan(math.radians(72.0) / 2.0)
+        self.assertEqual(slope * focal_sim * 1.3, 2000.0)
+        # ...and the same cap at the same distance on this camera and target
+        focal = (params["camera.width_px"] / 2.0) / math.tan(math.radians(params["camera.fov_deg"]) / 2.0)
+        self.assertEqual(slope * focal * params["estimation.w_guess"] / (focal * params["estimation.w_guess"]), slope)
+        self.assertAlmostEqual(slope * focal * params["estimation.w_guess"], 1552.38, places=1,
+                               msg="the gain the node derives for this camera and target")
+        if MISSION_SCRIPT.is_file():
+            mission = mission_profile(MISSION_SCRIPT.read_text())
+            self.assertEqual(mission.get("controller.visual_speed_slope"), slope,
+                             "the AirSim mission writes the same slope")
+            self.assertNotIn("controller.visual_speed_gain", mission,
+                             "a per-pixel gain would be ignored while the slope is set")
 
     def test_simulation_launch_zeroes_the_imu_bias(self):
         """use_simulation:=true - what every ROS-harness entry point passes to the launch file -
@@ -447,8 +478,10 @@ class LesoParamsConsistencyTest(unittest.TestCase):
             self.assertEqual(value, want, f"{name}: the harness profile was edited")
         real = dict(leaves(yaml.safe_load(YAML.read_text())
                            ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
-        for name in [*self.REAL_MACHINE_ONLY, "imu_bias", "guidance.backend"]:
-            self.assertNotEqual(frozen[name], real[name], f"{name}: the real machine's value reached the harness")
+        for name in [*self.REAL_MACHINE_ONLY, "imu_bias", "guidance.backend", "controller.visual_speed_slope",
+                     "controller.visual_speed_gain"]:
+            # a key the frozen profile leaves out runs at the node's default there
+            self.assertNotEqual(frozen.get(name, 0.0), real[name], f"{name}: the real machine's value reached the harness")
 
     def test_harness_entry_points_run_on_the_harness_profile(self):
         """run_scenario.sh, run_one.sh and sweep_fov.py launch the node on the frozen harness

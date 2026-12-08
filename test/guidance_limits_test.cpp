@@ -268,4 +268,29 @@ int main()
         require(axial_rejected);
     }
     require(std::isfinite(axial_speed_for_arrival(8, 16, -1e-9, 1.15)) == false);
+
+    // Image-speed cap given per metre of range -> the per-pixel gain for a camera and a target
+    // (gain = slope * focal * width): one tuning for any camera and target.
+    require(image_speed_gain_px(2.0, 1000.0, 0.5) == 1000.0);
+    require(image_speed_gain_px(0.0 + 1.0, 50.0, 2.0) == 100.0);
+    const double focal_sim = (1536.0 / 2.0) / std::tan(72.0 * M_PI / 360.0);
+    const double slope = 2000.0 / (focal_sim * 1.3);
+    // the AirSim calibration comes back bit-exactly on the simulator camera for its balloon...
+    require(image_speed_gain_px(slope, focal_sim, 1.3) == 2000.0);
+    // ...and the same cap at the same distance on another camera for another target
+    const double focal_real = (1920.0 / 2.0) / std::tan(71.51 * M_PI / 360.0);
+    const double gain_real = image_speed_gain_px(slope, focal_real, 0.8);
+    require(std::abs(gain_real / (focal_real * 0.8) - slope) < 1e-12);
+    require(std::abs(gain_real - 1552.38) < 0.01);
+    for (int bad = 0; bad < 6; ++bad) {  // zero / negative / non-finite inputs reject
+        bool rejected = false;
+        try {
+            image_speed_gain_px(bad == 0 ? 0.0 : (bad == 1 ? -1.0 : (bad == 2 ? std::numeric_limits<double>::quiet_NaN() : 1.0)),
+                                 bad == 3 ? 0.0 : (bad == 4 ? std::numeric_limits<double>::infinity() : 100.0),
+                                 bad == 5 ? 0.0 : 1.0);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected);
+    }
 }

@@ -49,6 +49,20 @@ inline double terminal_speed_floor_cap(double cruise_speed, double capped_speed,
     return std::min(cruise_speed, std::max(capped_speed, floor));
 }
 
+// Per-pixel gain of the image-speed cap for a cap given per metre of range. The controller
+// applies max(floor, gain_px / bbox_px) with bbox_px = focal * width / range, i.e. a cap of
+// (gain_px / (focal * width)) * range: the slope in (m/s)/m (1/s) is the camera- and
+// target-independent form of the tuning, and this is the gain for the camera and the target
+// actually flown (the resolved focal length and the width prior).
+inline double image_speed_gain_px(double slope, double focal_px, double width_m)
+{
+    if (!std::isfinite(slope) || slope <= 0 ||
+        !std::isfinite(focal_px) || focal_px <= 0 ||
+        !std::isfinite(width_m) || width_m <= 0)
+        throw std::invalid_argument("invalid image speed slope, focal length or target width");
+    return slope * focal_px * width_m;
+}
+
 inline double vertical_closure_speed_limit(double horizontal_speed, double horizontal_distance,
                                           double height_error)
 {

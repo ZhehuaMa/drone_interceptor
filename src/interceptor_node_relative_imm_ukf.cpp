@@ -3,6 +3,7 @@
 // controller stacks in relative_imm_ukf.h / advanced_hybrid_controller.h.
 
 #include "interceptor_node_relative_imm_ukf.h"
+#include "guidance_limits.h"
 
 #include <algorithm>
 #include <chrono>
@@ -244,6 +245,12 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.arrival_axial_floor", 4.0);
     this->declare_parameter<double>("controller.capture_range", 2.0);
     this->declare_parameter<double>("controller.visual_speed_gain", 0.0);
+    // Closing-speed cap from the image cue per metre of range ((m/s)/m = 1/s): cap = slope * range.
+    // Above 0 the node derives the per-pixel gain controller.visual_speed_gain stands for, as
+    // slope * focal length * estimation.w_guess (image_speed_gain_px), so one value gives the same
+    // speed profile on any camera and target; controller.visual_speed_gain is then unused.
+    // 0 = off: controller.visual_speed_gain is used as written.
+    this->declare_parameter<double>("controller.visual_speed_slope", 0.0);
     this->declare_parameter<double>("controller.visual_speed_floor", 0.0);
     this->declare_parameter<double>("controller.terminal_speed_floor", 0.0);
     this->declare_parameter<double>("controller.terminal_speed_bbox_threshold", 120.0);
@@ -531,9 +538,23 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     controller_->set_arrival_axial_cap(
         this->get_parameter("controller.arrival_axial_margin").as_double(),
         this->get_parameter("controller.arrival_axial_floor").as_double());
-    controller_->set_visual_speed_gain(
-        this->get_parameter("controller.visual_speed_gain").as_double(),
-        this->get_parameter("controller.visual_speed_floor").as_double());
+    {
+        const double slope = this->get_parameter("controller.visual_speed_slope").as_double();
+        const double floor = this->get_parameter("controller.visual_speed_floor").as_double();
+        double gain = this->get_parameter("controller.visual_speed_gain").as_double();
+        if (!std::isfinite(slope) || slope < 0.0)
+            throw std::invalid_argument("controller.visual_speed_slope must be finite and >= 0 ((m/s)/m; 0 = off)");
+        if (slope > 0.0) {
+            const double derived = image_speed_gain_px(slope, cam_fx_, w_guess_);
+            if (gain > 0.0)
+                RCLCPP_WARN(this->get_logger(), "controller.visual_speed_gain %.6g px*m/s is ignored: "
+                            "controller.visual_speed_slope %.6g (m/s)/m derives the image cap", gain, slope);
+            gain = derived;
+            RCLCPP_INFO(this->get_logger(), "image speed cap: slope %.6g (m/s)/m x fx %.2f px x width %.4g m "
+                        "= %.6g px*m/s over a %.6g m/s floor", slope, cam_fx_, w_guess_, gain, floor);
+        }
+        controller_->set_visual_speed_gain(gain, floor);
+    }
     controller_->set_terminal_speed_floor(
         this->get_parameter("controller.terminal_speed_floor").as_double(),
         this->get_parameter("controller.terminal_speed_bbox_threshold").as_double(),
@@ -2205,6 +2226,9 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         // takeoff): the same lateral settings, no boost. Absent/stale state (sim harness,
         // missing feed) leaves the mission an airborne one.
         bool ground_launch = false;
+        bool verdict_taken = false;
+        const char *landed_name = "UNDEFINED";
+        double landed_age_s = -1.0;
         if (launch_enable_ && controller_) {
             uint8_t landed;
             double landed_t;
@@ -2214,8 +2238,21 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
                 landed_t = landed_state_t_;
             }
             const double now_s = this->get_clock()->now().seconds();
+            verdict_taken = true;
+            landed_name = landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND ? "ON_GROUND"
+                         : landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_IN_AIR ? "IN_AIR" : "UNDEFINED";
+            landed_age_s = landed_t > 0.0 ? now_s - landed_t : -1.0;
             ground_launch = landed == mavros_msgs::msg::ExtendedState::LANDED_STATE_ON_GROUND &&
                             landed_t > 0.0 && now_s - landed_t < 1.0;
+        }
+        if (verdict_taken && !ground_launch) {
+            // Not a ground launch: say what the bridge reported at the trigger, so that a flight without
+            // the boost is attributable from this log alone (the bridge's MISSION line carries the height
+            // and the vertical speed behind the state).
+            RCLCPP_INFO(this->get_logger(),
+                "Landed state at the trigger: %s (%s): airborne mission without the launch boost",
+                landed_name, landed_age_s < 0.0 ? "no message received"
+                    : (std::string("last message ") + std::to_string(landed_age_s).substr(0, 4) + " s ago").c_str());
         }
         // The from-rest laws are the observer's: with another backend none of them would run, and
         // then this is not a standing start (the log line is the flights' verdict on it).

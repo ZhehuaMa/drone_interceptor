@@ -199,16 +199,20 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
   same values on top of the yaml - keep them equal; `test_profile_matches_airsim_mission` in
   `test/leso_params_consistency_test.py` checks it whenever `betaflight/` sits next to the
   workspace). Not the same on the two sides, by design: `camera.*` and `imu_bias` (the
-  vehicle's: real camera intrinsics, calibrated accelerometer bias) and whatever scales with
-  them or with the target - `controller.v_des`, `controller.visual_speed_gain` (px*m/s: per
-  focal length and per target width), `estimation.w_guess` (the target's effective visual
-  width). A simulator must not inherit those: the AirSim mission writes the simulator camera
-  (`--img-w/--img-h/--hfov`), `[0, 0, 0]` and its own values of those keys into the profile it
-  generates, `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`, and the
+  vehicle's: real camera intrinsics, calibrated accelerometer bias) and what scales with the
+  mission or the target - `controller.v_des`, `estimation.w_guess` (the target's effective
+  visual width), `leso.aim_drop_m` (where the hit point sits below the box). A simulator must
+  not inherit those: the AirSim mission writes the simulator camera (`--img-w/--img-h/--hfov`),
+  `[0, 0, 0]` and its own values of those keys into the profile it generates,
+  `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`, and the
   ROS harness runs on a frozen copy of the former profile, `config/harness_params.yaml`
   (`run_scenario.sh`, `run_one.sh`, `sweep_fov.py`; the simulator's image model reads it through
-  `--node-params`). Per-run overrides:
-  `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`.
+  `--node-params`). What scales with the CAMERA is written camera-independent and derived by
+  the node: `controller.visual_speed_slope` is the image cap per metre of range ((m/s)/m),
+  multiplied by the resolved focal length and `estimation.w_guess`
+  (`image_speed_gain_px` in `guidance_limits.h`; the node logs the gain it derived);
+  `controller.visual_speed_gain` is the per-pixel form, used only while the slope is 0.
+  Per-run overrides: `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`.
 
 ## Local instructions
 
@@ -293,14 +297,19 @@ Keep architecture-specific build/install/log outputs outside the source tree.
 - Launch boost in AirSim (`Launch boost ended ... by the latch release` in interceptor.log; in a
   recording `imu.csv` az against `leso.csv` d65). What to know:
   - A ground launch is recognised only if the bridge's landed state says ON_GROUND at the trigger.
-    When the bridge's landed detector flips to IN_AIR while the craft is armed and parked on the
-    launcher (baro height >= `landed.airborne_altitude`: 0.1 m in the simulator profile
-    `sitl_parameters.yaml` with a 0.05 m/s upward reading, or 0.3 m; 0.5 m on the real vehicle), no
-    boost, no hold and no ground-launch lateral settings are armed, and the craft leaves the pad
-    rotating under the guidance's first command: 5 of 13 launched flights in the user's 2026-12-04
-    morning runs, 1 of 19 in the batches of that day. Nothing can force the verdict (a
-    `launch.force`-style parameter was proposed and not built). Count `Ground launch detected` per
-    interceptor.log in every batch and void the flights without it.
+    When the bridge's landed detector says IN_AIR while the craft is armed and parked on the
+    launcher, no boost, no hold and no ground-launch lateral settings are armed, and the craft
+    leaves the pad rotating under the guidance's first command: 5 of 13 launched flights in the
+    user's 2026-12-04 morning runs, 5 of 79 in the batches of 2026-12-07 (user scenario 3 of 17).
+    Cause, found 2026-12-08: the simulator profile's airborne threshold (0.1 m) sat inside the
+    barometer noise (0.23 m per 20 Hz environment frame, 0.11 m after the 20-frame EMA and again in
+    the single-frame ground reference) plus the launcher's tracking after arming (2-6 cm), and the
+    frame-to-frame vertical speed kept IN_AIR until disarm. Fixed in the bridge (`landed_state.h`,
+    apm_bridge README "Landed state"): threshold 0.5 m, 100-frame EMA, 0.3 s speed window. Nothing
+    can force the verdict (a `launch.force`-style parameter was proposed and not built). Count
+    `Ground launch detected` per interceptor.log in every batch and void the flights without it;
+    when one is missing, the node's `Landed state at the trigger:` line and the bridge's
+    `Tracker Triggered : MISSION` line say what the detector saw.
   - The AirSim latch stand-in is a timer (`--launcher-release-delay`), not a force threshold: at 0.5
     it opens with the motors still spooling (actual thrust ~1 g; the commanded one is 4 g). On the
     unlatched tray (delay 0) the craft sits until the ramping thrust carries it: the boost ends at
