@@ -17,7 +17,9 @@ colcon --log-base "$workspace/log" build \
     --cmake-args -DCMAKE_BUILD_TYPE=Release 2>&1 | tee "$run/build.log"
 source "$workspace/install/setup.bash"
 cp /src/drone_interceptor/prototype/ros2_sim_node.py "$run/stage/prototype/"
-cp /src/drone_interceptor/config/relative_imm_ukf_params.yaml "$run/stage/config/"
+# Both the node and simulator use the frozen harness profile. A caller may replace it.
+HARNESS_PARAMS="/src/drone_interceptor/config/harness_params.yaml"
+cp "$HARNESS_PARAMS" "$run/stage/config/"
 launch_arguments=(use_simulation:=true)
 case "$scenario" in
     radar*) launch_arguments+=(use_radar:=true) ;;
@@ -27,20 +29,30 @@ esac
 # bench, hold the known target width fixed because ownship motion cannot
 # provide the parallax needed to estimate width and range independently.
 tilt_params='physics.max_tilt_deg=95.0,physics.max_tilt_terminal_deg=95.0'
+scenario_extra=
 case "$scenario" in
     rig_*)
-        launch_arguments+=(
-            "extra_params:=${tilt_params},estimation.freeze_width=true,estimation.w_guess=1.5,controller.visual_speed_gain=0.0,controller.a_lat_tilt_start_deg=50.0"
-        )
+        scenario_extra="${tilt_params},estimation.freeze_width=true,estimation.w_guess=1.5,controller.visual_speed_gain=0.0,controller.a_lat_tilt_start_deg=50.0"
         ;;
     dive)
-        launch_arguments+=("extra_params:=${tilt_params}")
+        scenario_extra="$tilt_params"
         ;;
 esac
+node_params="$HARNESS_PARAMS"
+caller_extra=
 while [[ $# -gt 0 && "$1" == *:=* ]]; do
-    launch_arguments+=("$1")
+    case "$1" in
+        parameters:=*) node_params="${1#parameters:=}" ;;
+        extra_params:=*) caller_extra="$caller_extra,${1#extra_params:=}" ;;
+        *) launch_arguments+=("$1") ;;
+    esac
     shift
 done
+# ROS launch keeps only the last extra_params token. Merge all values into one,
+# with caller values last so they override scenario defaults for duplicate keys.
+extra="${scenario_extra}${caller_extra}"
+[[ -z "$extra" ]] || launch_arguments+=("extra_params:=${extra#,}")
+launch_arguments+=("parameters:=$node_params")
 node_pid=
 cleanup() {
     [[ -n "$node_pid" ]] || return 0
@@ -62,7 +74,7 @@ node_pid=$!
 sleep 3
 set +e
 timeout --signal=TERM --kill-after=5s 90 \
-    python3 "$run/stage/prototype/ros2_sim_node.py" --scenario "$scenario" "$@" \
+    python3 "$run/stage/prototype/ros2_sim_node.py" --scenario "$scenario" --node-params "$node_params" "$@" \
     > "$run/simulator.log" 2>&1
 sim_result=$?
 set -e

@@ -24,7 +24,11 @@ scenario gets a fresh result directory. Preserve results before the operating sy
 are staged into the result directory so its CSV and summary never overwrite source files.
 
 `run_one.sh` delegates to the same runner. Existing leading `launch_arg:=value` overrides
-and subsequent simulator arguments remain supported. For example:
+and subsequent simulator arguments remain supported. Both the node and simulator read
+`config/harness_params.yaml`, which freezes the former simulation settings separately from
+the real vehicle profile. A `parameters:=...` override selects a replacement file for both;
+its path must be accessible inside the container. Scenario and caller `extra_params:=...`
+values are merged, with caller values taking precedence. For example:
 
 ```bash
 bash prototype/run_scenario.sh radar_reintercept radar_reintercept_enable:=true

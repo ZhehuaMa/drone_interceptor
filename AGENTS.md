@@ -198,14 +198,17 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
   flies, synced from the mission script's `apply_interceptor_profile` (which still writes the
   same values on top of the yaml - keep them equal; `test_profile_matches_airsim_mission` in
   `test/leso_params_consistency_test.py` checks it whenever `betaflight/` sits next to the
-  workspace). `camera.*` and `imu_bias` are the vehicle's (real camera intrinsics, calibrated
-  accelerometer bias): the simulator must not inherit either - the AirSim mission writes the
-  simulator camera (`--img-w/--img-h/--hfov`) and `[0, 0, 0]` into the profile it generates,
-  and `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`. Per-run
-  overrides: `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`. ROS-harness
-  scenarios started through `prototype/run_scenario.sh` keep the former hot profile and the
-  `imm_ukf` default arm through that script's `extra_params` overlay (`run_one.sh` and manual
-  launches run the yaml as it is).
+  workspace). Not the same on the two sides, by design: `camera.*` and `imu_bias` (the
+  vehicle's: real camera intrinsics, calibrated accelerometer bias) and whatever scales with
+  them or with the target - `controller.v_des`, `controller.visual_speed_gain` (px*m/s: per
+  focal length and per target width), `estimation.w_guess` (the target's effective visual
+  width). A simulator must not inherit those: the AirSim mission writes the simulator camera
+  (`--img-w/--img-h/--hfov`), `[0, 0, 0]` and its own values of those keys into the profile it
+  generates, `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`, and the
+  ROS harness runs on a frozen copy of the former profile, `config/harness_params.yaml`
+  (`run_scenario.sh`, `run_one.sh`, `sweep_fov.py`; the simulator's image model reads it through
+  `--node-params`). Per-run overrides:
+  `betaflight/src/test/sitl/airsim_intercept_mission.py --param k=v`.
 
 ## Local instructions
 
@@ -248,7 +251,8 @@ Keep architecture-specific build/install/log outputs outside the source tree.
 | `src/guidance_limits.h` | bounded axial speed / terminal speed floor / vision-range helpers (header-only) |
 | `src/imu_strapdown.h` | gyro attitude integration (header-only) |
 | `src/camera_pose_history.h` | timestamped camera orientation buffer (header-only) |
-| `config/relative_imm_ukf_params.yaml` | Runtime parameters (Camera8 SITL profile) |
+| `config/relative_imm_ukf_params.yaml` | Runtime parameters - the REAL machine's profile (see "LESO guidance backend") |
+| `config/harness_params.yaml` | The ROS harness's frozen profile (the values of 2026-12-07, before the real machine's went in) |
 | `prototype/ros2_sim_node.py` | ROS2 harness driving the real C++ node (incl. simulated radar relay) |
 | `prototype/sim_test_relative_imm_ukf.py` | Pure-Python mirror of the C++ estimator + controller |
 | `prototype/run_scenario.sh` | One-shot scenario runner: launches the node, drives it, prints the summary |
@@ -258,9 +262,11 @@ Keep architecture-specific build/install/log outputs outside the source tree.
 - `use_simulation` defaults `False` in the launch — verify before sim runs
 - Radar relay is OFF unless `radar.enable` / `launch_relative_imm_ukf.py use_radar:=True`
 - The width handover is only as good as `focal_length_`, which comes from `camera.width_px` and
-  `camera.fov_deg`. `airsim_settings.json` (30° / 960x960) does NOT match the launch defaults
-  (1920x1200 / 72°) — a focal error corrupts both the handover width and the terminal
-  monocular range. Align them before any AirSim run.
+  `camera.fov_deg`. The launch defaults carry the REAL camera (1920x1200 / 71.51°, 2026-12-07);
+  `airsim_settings.json`'s camera "0" is 1536x960 / 72° — a focal error corrupts both the
+  handover width and the terminal monocular range. For an AirSim run the mission writes the
+  simulator camera into the node's profile; the bridge (`sitl_parameters.yaml`) and the tracker
+  carry their own copy of it. Align them before any AirSim run.
 - `Eigen` is not declared in `package.xml` — rosdep won't install it; manual system install required
 - `quadrotor_msgs` is not in the rosdep index. Mount or clone its real source into the workspace and build it alongside `drone_interceptor` for the same architecture. See `docs/DOCKER_BUILD.md` for native x86_64 and ARM64 cross-build commands. The ARM64 image remains an explicit fallback.
 - AirSim LESO facts (2026-11-25 recordings): the FC accel-fused attitude is 5-9 deg nose-up

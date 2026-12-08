@@ -10,7 +10,10 @@ import os, re, signal, subprocess, sys, time
 
 PKG = "/media/nick/data/workspace/fpv_ws/src/drone_interceptor"
 EXE = "/media/nick/data/workspace/fpv_ws/install/drone_interceptor/lib/drone_interceptor/interceptor_node_relative_imm_ukf"
-PARAMS = "/media/nick/data/workspace/fpv_ws/install/drone_interceptor/share/drone_interceptor/config/relative_imm_ukf_params.yaml"
+# The harness profile (a frozen copy of what relative_imm_ukf_params.yaml held before it became
+# the real machine's profile): the scenarios were tuned on it, and the simulator's image model
+# reads the same file by default.
+PARAMS = f"{PKG}/config/harness_params.yaml"
 SETUP = ("export ROS_DOMAIN_ID=1 && source /opt/ros/jazzy/setup.bash && "
          "source /media/nick/data/workspace/fpv_ws/install/setup.bash")  # isolate from AirSim (domain 0)
 SIM_TIME = "12"
@@ -81,14 +84,11 @@ def run_one(scen, fov):
     kill_stray()
     vdes_override = os.environ.get("V_DES")
     vdes_arg = f" -p controller.v_des:={float(vdes_override)}" if vdes_override else ""
-    # The profile's imu_bias is the real machine's accelerometer calibration and the harness IMU
-    # is bias-free. This sweep starts the binary directly (launch_relative_imm_ukf.py zeroes the
-    # key itself for use_simulation:=true), so it is zeroed here.
-    zero_bias = " -p 'imu_bias:=[0.0,0.0,0.0]'"
     # launch node (own process group, line-buffered). log-level INFO so "node ready" is emitted.
+    # PARAMS is the harness profile, whose imu_bias is already [0, 0, 0] for the bias-free IMU.
     node = subprocess.Popen(
         f"bash -c \"{SETUP} && stdbuf -oL -eL {EXE} --ros-args --params-file {PARAMS} "
-        f"-p use_simulation:=true{zero_bias}{vdes_arg} --log-level INFO > {NODE_LOG} 2>&1\"",
+        f"-p use_simulation:=true{vdes_arg} --log-level INFO > {NODE_LOG} 2>&1\"",
         shell=True, start_new_session=True)
     try:
         if not wait_ready():

@@ -5,6 +5,7 @@ Launch file for the relative IMM-UKF based drone interceptor node.
 """
 
 import os
+import yaml
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
@@ -40,10 +41,15 @@ def _simulation_overrides(use_simulation):
     ros2_sim_node.py). The harness publishes a bias-free IMU, and the profile's imu_bias is the
     real machine's accelerometer calibration (user rule 2026-12-07: zeros for the simulator, the
     calibrated vector for the vehicle): it must not be subtracted from a bias-free measurement.
-    Applied after the profile file and ahead of extra_params, so a caller can still set imu_bias."""
-    if str(use_simulation).strip().lower() in ('true', '1'):
-        return {'imu_bias': [0.0, 0.0, 0.0]}
-    return {}
+    Applied after the profile file and ahead of extra_params (which cannot carry arrays)."""
+    # Read with the rule launch_ros applies to the node's own copy of the flag (a YAML
+    # boolean): a simulation never runs without the zeroing, and a value the node would
+    # refuse ('1', which arrives as an int) is not mistaken for a simulation here either.
+    try:
+        simulation = yaml.safe_load(str(use_simulation).strip()) is True
+    except yaml.YAMLError:
+        simulation = False
+    return {'imu_bias': [0.0, 0.0, 0.0]} if simulation else {}
 
 
 def _launch_setup(context):

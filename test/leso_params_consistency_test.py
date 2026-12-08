@@ -13,6 +13,9 @@ Two traps cost whole batches of AirSim flights on 2026-11-20/25:
 import ast
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -26,7 +29,13 @@ YAML = ROOT / "config" / "relative_imm_ukf_params.yaml"
 MISSION_SCRIPT = ((ROOT.parents[2] if len(ROOT.parents) > 2 else ROOT) / "betaflight" / "src"
                   / "test" / "sitl" / "airsim_intercept_mission.py")
 LAUNCH = ROOT / "launch" / "launch_relative_imm_ukf.py"
-HARNESS_RUNNER = ROOT / "prototype" / "run_scenario.sh"
+HARNESS_PROFILE = ROOT / "config" / "harness_params.yaml"
+HARNESS_RUNNER = ROOT / "prototype" / "run_scenario_in_container.sh"
+HARNESS_SIM = ROOT / "prototype" / "ros2_sim_node.py"
+FAKE_BBOX_PUBLISHER = ROOT / "test" / "fake_bbox_publisher.py"
+# Profile entries with a consumer outside the node (the ROS harness reads drag_coeff; the two
+# bbox ones are retained entries) - not node parameters.
+NOT_NODE_PARAMETERS = {"physics.drag_coeff", "perception.bbox_pos_std_dev", "perception.bbox_size_std_dev"}
 
 # type may nest angle brackets (std::vector<double>)
 DECLARE = re.compile(r'declare_parameter<((?:[^<>]|<[^<>]*>)*)>\s*\(\s*"([^"]+)"\s*,\s*(.*?)\)\s*;', re.S)
@@ -166,12 +175,19 @@ def mission_profile(source):
     return profile
 
 
-def harness_overlay():
-    """{key: raw text} of the HOT_PROFILE the ROS-harness runner prepends to extra_params."""
-    assignment = re.search(r'^HOT_PROFILE="(.*?)"\n', HARNESS_RUNNER.read_text(), re.M | re.S)
-    if assignment is None:
-        return None
-    return dict(item.split("=", 1) for item in assignment.group(1).replace("\\\n", "").split(","))
+def harness_runner_tokens(scenario, caller=()):
+    """Execute the container runner's argument-building block without building or launching."""
+    lines = HARNESS_RUNNER.read_text().splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith('HARNESS_PARAMS='))
+    end = next(index for index, line in enumerate(lines) if line == 'node_pid=')
+    with tempfile.TemporaryDirectory(prefix="harness_runner_") as directory:
+        path = Path(directory) / "arguments.sh"
+        block = [line for line in lines[start:end] if not line.startswith('cp ')]
+        path.write_text('set -e\nscenario=$1\nshift\n' + "\n".join(block)
+                        + '\nprintf "%s\\n" "${launch_arguments[@]}"\n')
+        return subprocess.run(["bash", str(path), scenario, *caller], capture_output=True, text=True,
+                              check=True, timeout=30).stdout.splitlines()
+
 
 
 class LesoParamsConsistencyTest(unittest.TestCase):
@@ -321,14 +337,23 @@ class LesoParamsConsistencyTest(unittest.TestCase):
     # What the AirSim mission writes that is not a profile value: decided per run (a scripted
     # hover handover) or a diagnostics stream for the recorder.
     MISSION_ONLY = ("controller.standing_start", "leso.debug_topic")
+    # Keys whose value in the profile is the REAL machine's and cannot equal the simulator's
+    # (2026-12-07, the user's values): the mission must still write the simulator's own value for
+    # each, so that the real one never reaches a simulator flight.
+    REAL_MACHINE_ONLY = {
+        "controller.visual_speed_gain": "px*m/s: the image cap per pixel scales with the camera's focal length",
+        "estimation.w_guess": "the target's effective visual width: the AirSim balloon's there, the real target's here",
+    }
 
     def test_profile_matches_airsim_mission(self):
         """The real machine and the AirSim simulator fly one set of control parameters
         (2026-12-07): the profile's leso.* and [LESO profile] keys are what the AirSim mission's
         apply_interceptor_profile writes for a leso run. The mission script still writes the same
         values on top of this file, so a simulator flight hides a divergence between the two -
-        this is what catches one. The simulator's sensors are the exception: its IMU is bias-free,
-        so the mission zeroes imu_bias instead of inheriting the real machine's calibration."""
+        this is what catches one. The exceptions are the simulator's sensors and what depends on
+        them: its IMU is bias-free, so the mission zeroes imu_bias instead of inheriting the real
+        machine's calibration; and the keys in REAL_MACHINE_ONLY differ by design (they depend on
+        the camera or on the target), so there only the mission's writing them is checked."""
         if not MISSION_SCRIPT.is_file():
             self.skipTest(f"{MISSION_SCRIPT} not found: the AirSim mission script sits next to "
                           "the workspace")
@@ -341,12 +366,17 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertNotIn("controller.v_des", mission, "a CLI-decided value must not be read as a constant")
         params = dict(leaves(yaml.safe_load(YAML.read_text())
                              ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
+        for name in self.REAL_MACHINE_ONLY:
+            self.assertIn(name, mission, f"{name}: the AirSim mission no longer writes the simulator's value - "
+                                         "a simulator flight would take the real machine's from the profile")
         compared = 0
         for name, value in sorted(mission.items()):
             if name in self.MISSION_ONLY or name == "imu_bias":
                 continue
             self.assertIn(name, params, f"{name}: the AirSim mission sets it, the profile does not carry it")
             self.assertIs(type(params[name]), type(value), f"{name}: parameter type")
+            if name in self.REAL_MACHINE_ONLY:
+                continue        # the profile carries the real machine's value here, by design
             self.assertEqual(params[name], value,
                              f"{name}: profile {params[name]!r} != AirSim mission {value!r}")
             compared += 1
@@ -359,45 +389,152 @@ class LesoParamsConsistencyTest(unittest.TestCase):
     def test_simulation_launch_zeroes_the_imu_bias(self):
         """use_simulation:=true - what every ROS-harness entry point passes to the launch file -
         must not subtract the real machine's accelerometer calibration from the harness's
-        bias-free IMU: the launch zeroes imu_bias for a simulation launch, and only for one."""
+        bias-free IMU: the launch zeroes imu_bias for a simulation launch, and only for one
+        (the flag read with the node's own rule, a YAML boolean)."""
         tree = ast.parse(LAUNCH.read_text())
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == "_simulation_overrides")
-        namespace = {}
+        namespace = {"yaml": yaml}          # the launch file imports yaml for its rule
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(LAUNCH), "exec"), namespace)
         overrides = namespace["_simulation_overrides"]
-        for raw in ("true", "True", "TRUE", "1"):
-            self.assertEqual(overrides(raw), {"imu_bias": [0.0, 0.0, 0.0]}, raw)
-        for raw in ("False", "false", "0", ""):
+        zero = {"imu_bias": [0.0, 0.0, 0.0]}
+        for raw in ("true", "True", "TRUE", "yes", "on", " true "):
+            self.assertEqual(overrides(raw), zero, raw)        # every spelling the node reads as True
+        for raw in ("False", "false", "FALSE", "no", "off", "0", ""):
             self.assertEqual(overrides(raw), {}, raw)
+        self.assertEqual(overrides("1"), {}, "'1' reaches the node as an int, which it refuses")
         setup = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                      and node.name == "_launch_setup")
-        # wired in: from the launch argument, ahead of the fixed overrides and of extra_params
+        # wired in, and in order: right after the profile file, ahead of the launch's fixed
+        # overrides and of extra_params (which must stay the last word)
         self.assertIn("_simulation_overrides(LaunchConfiguration('use_simulation').perform(context))",
                       ast.unparse(setup))
+        node_call = next(node for node in ast.walk(setup) if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Name) and node.func.id == "Node")
+        text = ast.unparse(node_call)
+        order = ["LaunchConfiguration('parameters')", "*([simulation] if simulation else [])",
+                 "{'use_simulation': LaunchConfiguration('use_simulation')}", "[extra] if extra else []"]
+        positions = [text.index(item) for item in order]
+        self.assertEqual(positions, sorted(positions), text)
 
-    def test_harness_overlay_names_declared_parameters(self):
-        """prototype/run_scenario.sh keeps the ROS harness on its former hot profile through a
-        hand-written extra_params overlay. A key the node does not declare would be dropped
-        silently by the node, so every overlay key must be declared; its leso.* values are the
-        node's declared defaults, which is what the harness ran before the profile carried the
-        deployed values; and it holds the harness's default arm on imm_ukf (the profile's
-        backend is the real machine's choice)."""
-        overlay = harness_overlay()
-        self.assertIsNotNone(overlay, "HOT_PROFILE is no longer defined in prototype/run_scenario.sh")
+    def test_harness_profile_is_frozen(self):
+        """The ROS harness runs on config/harness_params.yaml, a frozen copy of the profile as it
+        was before the real machine's values went into config/relative_imm_ukf_params.yaml
+        (2026-12-07): a bias-free imu_bias, the simulator camera, and the values its scenarios
+        were tuned on. Nothing of the real machine's profile reaches it - neither by following
+        that file nor through an edit here."""
+        frozen = dict(leaves(yaml.safe_load(HARNESS_PROFILE.read_text())
+                             ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
         decl = declared()
-        self.assertEqual(sorted(key for key in overlay if key not in decl), [],
-                         "overlay keys the node never declares (silently ignored)")
-        for key, text in overlay.items():
-            if not key.startswith("leso."):
+        self.assertEqual(sorted(key for key in frozen if key not in decl and key not in NOT_NODE_PARAMETERS),
+                         [], "harness profile keys the node never declares (silently ignored)")
+        self.assertEqual(frozen["imu_bias"], [0.0, 0.0, 0.0], "the harness IMU is bias-free")
+        self.assertEqual({key: frozen["camera." + key] for key in ("width_px", "height_px", "fov_deg")},
+                         {"width_px": 1536, "height_px": 960, "fov_deg": 72.0}, "the simulator camera")
+        former = {"guidance.backend": "imm_ukf", "controller.v_des": 20.0, "controller.max_yaw_rate": 0.0,
+                  "controller.terminal_speed_los_rate_threshold": 0.15, "controller.visual_speed_gain": 600.0,
+                  "controller.visual_speed_floor": 2.6, "estimation.w_guess": 1.0, "leso.yaw_ff_tau": 0.05}
+        for name, value in former.items():
+            self.assertEqual(frozen.get(name), value, f"{name}: the harness profile was edited")
+        self.assertFalse(frozen.get("estimation.freeze_width", False), "the harness profile was edited")
+        # the observer's former values are the node's declared defaults (a key the file leaves out
+        # runs at them); they are compared through the same parser the node's tests use
+        for name, value in frozen.items():
+            if not name.startswith("leso.") or name in former:
                 continue
-            kind, default = decl[key]
-            if kind == "bool":
-                self.assertEqual(text, default.strip(), f"{key}: overlay {text} != declared default {default}")
-            else:
-                self.assertAlmostEqual(float(text), float(default.rstrip("f")), places=9,
-                                       msg=f"{key}: overlay {text} != declared default {default}")
-        self.assertEqual(overlay.get("guidance.backend"), "imm_ukf")
+            kind, default = decl[name]
+            want = default.strip() == "true" if kind == "bool" else float(default.rstrip("f"))
+            self.assertEqual(value, want, f"{name}: the harness profile was edited")
+        real = dict(leaves(yaml.safe_load(YAML.read_text())
+                           ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
+        for name in [*self.REAL_MACHINE_ONLY, "imu_bias", "guidance.backend"]:
+            self.assertNotEqual(frozen[name], real[name], f"{name}: the real machine's value reached the harness")
+
+    def test_harness_entry_points_run_on_the_harness_profile(self):
+        """run_scenario.sh, run_one.sh and sweep_fov.py launch the node on the frozen harness
+        profile and the simulator's image model (ros2_sim_node.py) reads the same file; the
+        by-hand recipe in that file's docstring does the same and passes use_simulation:=True,
+        which is what zeroes imu_bias for the harness's bias-free IMU."""
+        runner = HARNESS_RUNNER.read_text()
+        self.assertIn('HARNESS_PARAMS="/src/drone_interceptor/config/harness_params.yaml"', runner)
+        self.assertIn('--node-params "$node_params"', runner)
+        self.assertIn('launch_arguments=(use_simulation:=true)', runner)
+        self.assertNotIn("HOT_PROFILE", runner)
+        outer = (ROOT / "prototype" / "run_scenario.sh").read_text()
+        self.assertIn('bash /src/drone_interceptor/prototype/run_scenario_in_container.sh', outer)
+        one = (ROOT / "prototype" / "run_one.sh").read_text()
+        self.assertIn('exec bash "$directory/run_scenario.sh" "$@"', one)
+        self.assertIn('PARAMS = f"{PKG}/config/harness_params.yaml"',
+                      (ROOT / "prototype" / "sweep_fov.py").read_text())
+        sim = HARNESS_SIM.read_text()
+        self.assertIn("def _node_params_path", sim)
+        for candidate in ("'config',\n                     'harness_params.yaml'", "'config/harness_params.yaml'"):
+            self.assertIn(candidate, sim, "the image model's default profile must be the harness profile")
+        commands, current = [], ""
+        for line in sim.split('"""')[1].splitlines():
+            if current or "ros2 launch" in line:
+                current += " " + line.strip().rstrip("\\").strip()
+                if not line.rstrip().endswith("\\"):
+                    commands.append(current)
+                    current = ""
+        self.assertGreaterEqual(len(commands), 2, "the by-hand recipe lost its launch commands")
+        for command in commands:
+            self.assertIn("use_simulation:=True", command)
+            self.assertIn("harness_params.yaml", command)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_harness_runner_hands_the_node_one_profile_and_one_extra_params(self):
+        """The container runner argument-building lines (nothing is launched):
+        the node always gets a parameters file - the harness profile, or the caller's - and at
+        most one extra_params token, the scenario's overrides first and the caller's last (ros2
+        launch keeps only the last token; _parse_extra_params keeps the last value of a key)."""
+        def launch_args(scenario, caller=()):
+            tokens = harness_runner_tokens(scenario, caller)
+            files = [token for token in tokens if token.startswith("parameters:=")]
+            extras = [token for token in tokens if token.startswith("extra_params:=")]
+            self.assertEqual(len(files), 1, tokens)
+            self.assertLessEqual(len(extras), 1, tokens)
+            self.assertIn("use_simulation:=true", tokens)
+            rest = sorted(token for token in tokens
+                          if not token.startswith(("parameters:=", "extra_params:="))
+                          and token not in ("use_simulation:=true", "use_radar:=false"))
+            return (files[0][len("parameters:="):],
+                    extras[0][len("extra_params:="):] if extras else "", rest)
+        profile, extra, rest = launch_args("nominal")
+        self.assertTrue(profile.endswith("/src/drone_interceptor/config/harness_params.yaml"), profile)
+        self.assertEqual((extra, rest), ("", []))          # simulation and radar defaults checked above
+        self.assertEqual(launch_args("radar_far")[2], ["use_radar:=true"])
+        self.assertEqual(launch_args("dive")[1], "physics.max_tilt_deg=95.0,physics.max_tilt_terminal_deg=95.0")
+        self.assertIn("controller.visual_speed_gain=0.0", launch_args("rig_pitch_sweep")[1])
+        profile, extra, rest = launch_args("orbit_5", ["extra_params:=guidance.backend=leso"])
+        self.assertEqual((extra, rest), ("guidance.backend=leso", []))
+        # a scenario that adds its own token no longer swallows the caller's; the caller's wins
+        profile, extra, rest = launch_args(
+            "rig_90_sweep", ["extra_params:=guidance.backend=leso,physics.max_tilt_deg=60.0"])
+        items = extra.split(",")
+        self.assertLess(items.index("physics.max_tilt_deg=95.0"), items.index("physics.max_tilt_deg=60.0"))
+        self.assertIn("guidance.backend=leso", items)
+        self.assertEqual(launch_args("nominal", ["parameters:=/x/bench_rig_params.yaml"])[:2],
+                         ("/x/bench_rig_params.yaml", ""))
+        self.assertEqual(launch_args("dive", ["parameters:=/x/bench.yaml", "extra_params:=leso.wo=10.0"]),
+                         ("/x/bench.yaml",
+                          "physics.max_tilt_deg=95.0,physics.max_tilt_terminal_deg=95.0,leso.wo=10.0", []))
+        self.assertEqual(launch_args("radar_far", ["radar_reintercept_enable:=true"])[2],
+                         ["radar_reintercept_enable:=true", "use_radar:=true"])
+
+    def test_fake_bbox_publisher_defaults_match_the_profile_camera(self):
+        """test/fake_bbox_publisher.py (the no-prop MISSION bench test) places its fake box at
+        the centre of a hard-coded image size; the node subtracts the principal point of the
+        camera in the profile it runs on. With the two apart the default box is a phantom bearing
+        off the boresight (8.2 deg / 5.1 deg when the publisher stayed at 1536x960 and the profile
+        had moved on to the real camera)."""
+        source = FAKE_BBOX_PUBLISHER.read_text()
+        camera = yaml.safe_load(YAML.read_text())["interceptor_node_relative_imm_ukf"]["ros__parameters"]["camera"]
+        for option, key in (("--image-width", "width_px"), ("--image-height", "height_px")):
+            match = re.search(r'"%s", type=int, default=(\d+)' % re.escape(option), source)
+            self.assertIsNotNone(match, f"{option} is no longer declared with an int default")
+            self.assertEqual(int(match.group(1)), camera[key],
+                             f"{option}: the publisher's default must be the profile's camera.{key}")
 
 
 if __name__ == "__main__":

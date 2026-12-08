@@ -16,13 +16,15 @@ camera_pose_history.h at()):
   * bbox.header.stamp 必须与 /fpv/gimbal 的某帧 stamp 一致 —— 这里逐字复制驱动帧的
     stamp, 保证估计器 gimbal_history_ 精确匹配 (或落入 <=50 ms 的零阶保持窗)。
   * bbox 中心是绝对像素坐标 (估计器自己减主点); 尺寸取 width (size_x) 供单目测距
-    r = focal * w_guess / size_x, 默认 80 px @ fx~1057, w_guess 1.0 -> r~13.2 m。
-  * 两个消费者各按自己的 camera 段减主点: drone_interceptor (relative_imm_ukf_params.yaml:
-    1536x960 @ 72°, 主点 768/480) 和, 自 2026-11-30, 桥的 MISSION 云台环 (apm_bridge README
-    "Target box and line of sight"; custom_link_parameters.yaml 的 camera 段是真机相机
-    960x960, 主点 480/480)。--image-width/height 的默认值取拦截器那份; 两份 camera 段不同时,
-    默认的"画面中心"目标对桥是偏航 -14.7° 的视线 —— C20S 只有俯仰轴 (俯仰仍是 0), 不受影响;
-    带偏航轴的云台先把两份 camera 段改成一致。
+    r = focal * w_guess / size_x, 默认 80 px @ 真机相机 fx≈1333 (1920x1200 @ 71.51°),
+    w_guess 0.8 (冻结) -> r≈13.3 m。
+  * 两个消费者各按自己的 camera 段减主点: drone_interceptor (relative_imm_ukf_params.yaml,
+    2026-12-07 起是真机相机 1920x1200 @ 71.51°, 主点 960/600) 和, 自 2026-11-30, 桥的
+    MISSION 云台环 (apm_bridge README "Target box and line of sight";
+    custom_link_parameters.yaml 的 camera 段, 2026-12-07 起同为 1920x1200)。
+    --image-width/height 的默认值取拦截器那份 (test/leso_params_consistency_test.py 钉住两者
+    一致); 换相机、或让拦截器跑别的 profile (bench_rig_params.yaml 仍是 1536x960) 时用
+    --image-width/--image-height 指明, 否则默认的"画面中心"目标不在主点上。
   * frame_id 非空 = 有效检测 (空串 = 丢失)。
 
 用法 (先 source ROS + 工作区):
@@ -158,14 +160,15 @@ def main():
     parser.add_argument("--rate", type=float, default=30.0,
                         help="detection publish rate (Hz, 挂靠 gimbal 帧)")
     parser.add_argument("--bbox-width", type=float, default=80.0,
-                        help="bbox 宽 (px, 单目测距用; 80px@fx1057,w1.0 -> ~13.2m)")
+                        help="bbox 宽 (px, 单目测距用; 80px@fx1333,w0.8 -> ~13.3m)")
     parser.add_argument("--bbox-height", type=float, default=80.0, help="bbox 高 (px)")
     parser.add_argument("--offset-x", type=float, default=0.0,
                         help="目标相对图像中心的水平偏移 (px, +右)")
     parser.add_argument("--offset-y", type=float, default=0.0,
                         help="目标相对图像中心的垂直偏移 (px, +下)")
-    parser.add_argument("--image-width", type=int, default=1536, help="相机图像宽 (px)")
-    parser.add_argument("--image-height", type=int, default=960, help="相机图像高 (px)")
+    parser.add_argument("--image-width", type=int, default=1920,
+                        help="相机图像宽 (px): 默认是拦截器 yaml 的 camera.width_px, 两处须一致")
+    parser.add_argument("--image-height", type=int, default=1200, help="相机图像高 (px)")
     parser.add_argument("--lock-delay", type=float, default=0.5,
                         help="ON 到 tracker_state=2(Tracking) 的延迟 (s)")
     parser.add_argument("--always-on", action="store_true",

@@ -55,15 +55,18 @@ ros2 launch apm_bridge custom_link.launch.py \
 ros2 launch drone_interceptor launch_relative_imm_ukf.py
 ```
 
-默认 `use_simulation:=False` + 打包的 `relative_imm_ukf_params.yaml`(1536×960/FOV72°,
-use_gimbal=true,w_guess=1.0,v_des=20)。地面发射 boost 只有一种(2026-12-04 起):**保持发射姿态**——助推期间姿态保持、推力恒为
+默认 `use_simulation:=False` + 打包的 `relative_imm_ukf_params.yaml`——2026-12-07 起是**真机剖面**:
+相机 1920×1200/71.51°(主点 960/600,fx≈1333),use_gimbal=true,后端 leso,`w_guess` 0.8(冻结),
+`v_des` 40,`imu_bias` 为标定值。地面发射 boost 只有一种(2026-12-04 起):**保持发射姿态**——助推期间姿态保持、推力恒为
 `launch.thrust_g`(主 yaml 4.0 g)沿机体轴,直到加速度计显示载具已脱扣(轴向加速度超过
 `launch.release_accel` 并持续 `release_debounce`)。台架上载具不动,判据不会触发,所以助推持续到
 `max_duration`(2 s),随后节点报一次 `Launch boost timed out …`,附带锁住期间的轴向加速度范围
 (真机定 `release_accel` 要测的正是这个量)。`bench_rig_params.yaml` 里 `launch.enable: false`,
 台架默认不助推;要在台架上跑它用 `extra_params:="launch.enable=true"`(节点参数走 launch 文件的 `extra_params`;`launch.enable:=true` 不是 launch 参数,Jazzy 下会被静默忽略)。无保持的旧助推(2026-12-04 删除,
 `launch.attitude_hold` 参数随之取消)的 11-09/11-12 需求曲线(首指令 3.55 g、朝目标倾)不再能复现;
-`bench_rig_params.yaml` 仍保持三轴台架剖面(`a_z_limit: 12.0` → 2.22 g)。
+`bench_rig_params.yaml` 仍保持三轴台架剖面(`a_z_limit: 12.0` → 2.22 g)。**注意**:`bench_rig_params.yaml`
+是 2026-12-07 之前的旧副本——`imu_bias` 全 0、相机段仍是仿真器的 1536×960/72°、没有 leso 段;在接着真机
+相机与真机 IMU 的台架上用它之前,先把相机段和 `imu_bias` 对齐到主 yaml。
 
 ## 4. 启动假 bbox 发布器(终端 C)
 
@@ -72,12 +75,13 @@ python3 ~/workspace/fpv_ws/src/drone_interceptor/test/fake_bbox_publisher.py
 ```
 
 - 默认等 arm 边沿 ON 再发布;预检可加 `--always-on`
-- 假目标几何:bbox 80 px @ fx≈1057、w_guess 1.0 → r_est≈13.2 m,画面中心(=云台指向);
+- 假目标几何:bbox 80 px @ fx≈1333、w_guess 0.8(冻结) → r_est≈13.3 m,画面中心(=云台指向);
   调 `--bbox-width`(px)改变估计距离
 - 桥的 MISSION 云台环也从这个框的中心推视线,用的是**桥自己**的 camera 段
-  (`custom_link_parameters.yaml`:真机相机 960×960,主点 480/480),与拦截器那份
-  (1536×960 @ 72°,主点 768/480)不同:默认假目标 (768,480) 对拦截器是画面中心,对桥是
-  偏航 −14.7°、俯仰 0。C20S 只有俯仰轴,不受影响;带偏航轴的云台先把两份 camera 段改成一致。
+  (`custom_link_parameters.yaml`),2026-12-07 起与拦截器那份一致(1920×1200 @ 71.51°,主点 960/600):
+  默认假目标 (960,600) 对两者都是画面中心。发布器的默认分辨率跟着拦截器 yaml
+  (`test/leso_params_consistency_test.py` 钉住);拦截器换相机或改跑别的 profile 时,用
+  `--image-width/--image-height` 指明,否则"画面中心"目标会偏离主点。
 - 若曾在 fake 启动前已解锁:重新上锁→解锁产生新 ON 边沿,或用 `--always-on`
 
 ## 5. 启动记录器(终端 D)+ 未标定 keepalive(终端 E,demand-only 必须)
