@@ -89,7 +89,8 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 | `src/guidance_limits.h` | bounded axial speed / terminal speed floor / vision-range helpers (header-only) |
 | `src/imu_strapdown.h` | gyro attitude integration (header-only) |
 | `src/camera_pose_history.h` | timestamped camera orientation buffer (header-only) |
-| `config/relative_imm_ukf_params.yaml` | Runtime parameters (Camera8 SITL profile) |
+| `config/relative_imm_ukf_params.yaml` | Runtime parameters - the REAL machine's profile since 2026-12-07 (real camera, calibrated imu_bias; simulators override those - see AGENTS.md "LESO guidance backend") |
+| `config/harness_params.yaml` | The ROS harness's frozen profile (the values of 2026-12-07, before the real machine's went in) |
 | `prototype/ros2_sim_node.py` | ROS2 harness driving the real C++ node (incl. simulated radar relay) |
 | `prototype/run_scenario.sh` | One-shot scenario runner: launches the node, drives it, prints the summary |
 
@@ -98,5 +99,7 @@ cd ~/workspace/fpv_ws && colcon build --packages-select drone_interceptor
 - `use_simulation` defaults `False` in the launch — verify before sim runs
 - Radar relay is OFF unless `radar.enable` / `launch_relative_imm_ukf.py use_radar:=True`
 - The width handover rides on `focal_length_` (from `camera.width_px` + `camera.fov_deg`);
-  `airsim_settings.json` (30° / 960x960) does NOT match the launch defaults (1536x960 / 72°)
+  the launch defaults carry the REAL camera (1920x1200 / 71.51°) while `airsim_settings.json`'s
+  camera "0" is 1536x960 / 72° - the AirSim mission writes the simulator camera into the node's
+  profile; the bridge and the tracker carry their own copy of it
 - `Eigen` is not declared in `package.xml` — rosdep won't install it; manual system install required

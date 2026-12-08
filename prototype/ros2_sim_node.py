@@ -20,13 +20,21 @@ Camera: pinhole projection on a semi-strapdown single-axis pitch gimbal (boresig
 near-horizontal, 5° down-gaze bias, servo lag 0.1 s) + Gaussian noise. The actual camera-to-world
 orientation q_C_W is published on /fpv/gimbal (sensor_msgs/Imu), matching the C++ interceptor node.
 
-Usage:
-  ros2 launch drone_interceptor launch_relative_imm_ukf.py   # terminal 1
-  python3 ros2_sim_node.py --scenario nominal                 # terminal 2
+Usage (one shot, on the harness profile the scenarios were tuned on):
+  ./run_scenario.sh nominal
+
+Usage (two terminals, by hand). use_simulation:=True is what zeroes imu_bias for the bias-free
+IMU published here, and the node must run on the HARNESS profile - not on
+config/relative_imm_ukf_params.yaml, which is the real machine's profile (real camera, calibrated
+accelerometer bias). PKG=$(ros2 pkg prefix drone_interceptor)/share/drone_interceptor:
+  ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=True \
+      parameters:=$PKG/config/harness_params.yaml                        # terminal 1
+  python3 ros2_sim_node.py --scenario nominal --node-params $PKG/config/harness_params.yaml   # 2
 
   # radar relay mid-course guidance (target starts outside the camera FOV):
-  ros2 launch drone_interceptor launch_relative_imm_ukf.py use_radar:=True
-  python3 ros2_sim_node.py --scenario radar_relay
+  ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=True use_radar:=True \
+      parameters:=$PKG/config/harness_params.yaml
+  python3 ros2_sim_node.py --scenario radar_relay --node-params $PKG/config/harness_params.yaml
 
 Scenarios: nominal, crossing, maneuvering, dropout, noise, wrong_w,
            radar_relay, radar_far, radar_maneuver, radar_only, radar_overbound
@@ -54,26 +62,51 @@ from std_msgs.msg import Header, Bool
 
 
 # ============================================================================
-# Constants — loaded from config/relative_imm_ukf_params.yaml (sim2real consistency)
+# Constants — loaded from the profile the node under test runs on (sim2real consistency)
 # ============================================================================
 M_PI = math.pi
 
 
+def _node_params_path():
+    """The profile the node under test was launched with, from --node-params - read here, ahead
+    of argparse, because the constants below are built at import time. The image model must use
+    the camera and the physics of the file the NODE runs on."""
+    for index, item in enumerate(sys.argv):
+        if item == "--node-params" and index + 1 < len(sys.argv):
+            return sys.argv[index + 1]
+        if item.startswith("--node-params="):
+            return item.split("=", 1)[1]
+    return None
+
+
+def _read_params(path):
+    with open(path) as handle:
+        doc = yaml.safe_load(handle)
+    return doc.get('interceptor_node_relative_imm_ukf', {}).get('ros__parameters', {})
+
+
 def _load_yaml_config():
-    """Load the C++ node's config yaml so the sim stays in sync without manual alignment.
-    Tries: (1) next to this script (../config/), (2) the install share dir. Falls back to
-    the hardcoded defaults below if neither is found."""
+    """Load the interceptor profile the harness runs on, so the sim's image model (camera,
+    physics) matches the node without manual alignment. That is config/harness_params.yaml - a
+    frozen copy of what config/relative_imm_ukf_params.yaml held before it became the real
+    machine's profile (2026-12-07) - unless --node-params names the file the node was launched
+    with. Tries: (1) --node-params (must be readable), (2) next to this script (../config/),
+    (3) the install share dir. Falls back to the hardcoded defaults below if none is found."""
+    named = _node_params_path()
+    if named:
+        try:
+            return _read_params(named)
+        except (OSError, yaml.YAMLError) as error:
+            raise SystemExit(f"[sim] --node-params {named}: cannot be read ({error})")
     candidates = [
         os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config',
-                     'relative_imm_ukf_params.yaml'),
+                     'harness_params.yaml'),
         '/media/nick/data/workspace/fpv_ws/install/drone_interceptor/share/drone_interceptor/'
-        'config/relative_imm_ukf_params.yaml',
+        'config/harness_params.yaml',
     ]
     for path in candidates:
         try:
-            with open(path) as f:
-                doc = yaml.safe_load(f)
-            return doc.get('interceptor_node_relative_imm_ukf', {}).get('ros__parameters', {})
+            return _read_params(path)
         except (FileNotFoundError, OSError, yaml.YAMLError):
             continue
     print("[sim] WARNING: config yaml not found — using hardcoded fallback defaults")
@@ -329,7 +362,7 @@ SCENARIOS = {
         target_width=1.5, dropout=None),
     # 'maneuvering' == sim_test_relative_imm_ukf.py scenario 7 (maneuvering_v20): same coordinated-
     # turn target (omega=0.3, r=15, start [45,0,10]). In this harness the pursuer's v_des comes from
-    # the C++ node's yaml (20 m/s), which is exactly scenario 7's high-speed intent — so this single
+    # the profile the node runs on (config/harness_params.yaml: 20 m/s), which is exactly scenario 7's high-speed intent — so this single
     # entry already covers scenario 7 (no separate duplicate needed). sim_test's scenario 3 uses the
     # same target at v_des=10, a speed distinction that lives in the node config, not this harness.
     'maneuvering': dict(
@@ -1053,6 +1086,10 @@ class SimNode(Node):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--scenario', default='nominal', choices=list(SCENARIOS.keys()))
+    parser.add_argument('--node-params', default=None,
+                        help='the interceptor profile the node under test was launched with; the '
+                             'image model reads its camera and physics (default: '
+                             'config/harness_params.yaml; read before the other arguments)')
     parser.add_argument('--fov_pos', default=None, choices=list(FOV_POSITIONS.keys()),
                         help='override target_init: place the target at this FOV image position, at '
                              'the scenario nominal range (world-frame velocity unchanged)')

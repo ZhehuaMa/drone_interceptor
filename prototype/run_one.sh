@@ -13,8 +13,13 @@ set -u
 
 # Detach the node into its own session/process-group so teardown can't signal this shell.
 # use_simulation:=true disables body-rate EMA attenuation (the Python harness has no inner
-# attitude loop; AirSim/real HW need it). See the use_simulation flag convention.
-setsid ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=true >/tmp/node_${SCEN}.log 2>&1 &
+# attitude loop; AirSim/real HW need it) and zeroes imu_bias for the harness's bias-free IMU.
+# The node runs on the HARNESS profile (a frozen copy of what
+# config/relative_imm_ukf_params.yaml held before it became the real machine's profile), and so
+# does the simulator's image model below - not on the real machine's camera and calibration.
+HARNESS_PARAMS="$PKG/config/harness_params.yaml"
+setsid ros2 launch drone_interceptor launch_relative_imm_ukf.py use_simulation:=true \
+    parameters:="$HARNESS_PARAMS" >/tmp/node_${SCEN}.log 2>&1 &
 NODEPG=$!
 trap 'kill -TERM -'"$NODEPG"' 2>/dev/null' EXIT
 
@@ -24,6 +29,6 @@ for _ in $(seq 1 60); do
 done
 sleep 1.0   # let subscriptions/qos settle
 
-python3 "$PKG/prototype/ros2_sim_node.py" --scenario "$SCEN"
+python3 "$PKG/prototype/ros2_sim_node.py" --scenario "$SCEN" --node-params "$HARNESS_PARAMS"
 echo "===== SUMMARY ($SCEN) ====="
 cat "$PKG/prototype/ros2_sim_${SCEN}_summary.txt" 2>/dev/null || echo "(no summary)"
