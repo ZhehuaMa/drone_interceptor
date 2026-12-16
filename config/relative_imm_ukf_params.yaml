@@ -7,8 +7,9 @@ interceptor_node_relative_imm_ukf:
     # ---- Guidance backend switch (A/B) ---------------------------------------
     # "imm_ukf" : PN/APN over the 10D relative IMM-UKF state.
     # "leso": gyro-decoupled LOS filter + per-channel 3rd-order LESO
-    # (leso_guidance.h; doc/leso_dev_plan.md). The mission script's
-    # --guidance-backend CLI overrides this per run (its batches fly leso).
+    # (leso_guidance.h; doc/leso_dev_plan.md). The AirSim mission script
+    # flies this file as it is (its batches fly leso); the mission's
+    # --param guidance.backend=... overrides it for one run.
     # The leso.* block and the keys marked [LESO profile] further down are
     # the control parameters the AirSim mission flies (synced 2026-12-07):
     # the same observer, lateral and terminal-limit tuning on the real
@@ -24,13 +25,16 @@ interceptor_node_relative_imm_ukf:
     # LESO backend tuning — the profile the AirSim mission flies, synced here
     # from airsim_intercept_mission.py's apply_interceptor_profile on
     # 2026-12-07 so that the real machine and the simulator run ONE set of
-    # control parameters (detector-jitter hardened: lower wo and N, a longer
-    # lamdot EMA over a smaller deadband, yaw feedforward off). Until then
+    # control parameters. Since 2026-12-14 this file is the only source: the
+    # mission script writes no tuning (only the simulator's camera, IMU bias,
+    # target width, aim_drop_m and --guidance-speed) - user decision.
+    # Detector-jitter hardened: lower wo and N, a longer
+    # lamdot EMA over a smaller deadband, yaw feedforward off. Until then
     # this block carried the HOT/HARNESS profile (ideal detector, 1.5 px
     # noise) and the mission script layered the AirSim values on top.
-    #   - The mission script still writes these same values on top of this
-    #     file for a leso run: the two must stay equal
-    #     (test_profile_matches_airsim_mission in test/leso_params_consistency_test.py).
+    #   - The mission script writes none of these values any more:
+    #     test_profile_matches_airsim_mission in test/leso_params_consistency_test.py
+    #     checks that it writes only the simulator's own values.
     #   - The ROS harness does not load this file: it runs on a frozen copy
     #     of the profile as it was before this became the real machine's
     #     (config/harness_params.yaml; the deployed hardening here once took
@@ -292,10 +296,6 @@ interceptor_node_relative_imm_ukf:
       # bank, zero above 45 deg — wings-level pursuit is unaffected, the loop cannot close.
       a_lat_bank_start_deg: 20.0
       a_lat_bank_end_deg: 45.0
-      # Max body NOSE-UP pitch the C20S gimbal can compensate (up-travel is +40 deg; 35 keeps
-      # a 5 deg margin): braking harder nose-up saturates the servo and drops the boresight
-      # below the target. 0 = unlimited.
-      gimbal_nose_up_max_deg: 35.0
       # Pitch-only gimbal MISSION window (bridge gimbal.pitch_mission_max): on the window's
       # lower bound the camera holds a direction only (90 - pitch_mission_max) above the body
       # nose (20 deg for the C20S profile). Nose-up - axial braking - is then limited so the
@@ -314,7 +314,7 @@ interceptor_node_relative_imm_ukf:
       # an AirSim batch without the limit a 2-5 deg bearing error at activation grew into a
       # 38-46 deg boresight swing and 57-61 deg of bank (2026-11-25), and the 24 hits never
       # commanded more than 8 deg/s of yaw. A controller limit: it binds both backends.
-      max_yaw_rate: 0.15
+      max_yaw_rate: 0.5
       # FOV keep-in-frame guard
       # Gimbal altitude corrections only reinforce the target's relative-height direction:
       # an upper target below the boresight cannot override a ground-launch climb with descent.
@@ -327,7 +327,7 @@ interceptor_node_relative_imm_ukf:
       # v_des (or 1e9) to restore full high-speed PN lead. On the leso backend this caps only
       # the legacy law of the observer's launch quarantine; the LESO's PN runs on the uncapped
       # ownship closing speed.
-      v_pn_ref: 12.0      # m/s, cap on v_fwd in PN lateral accel
+      v_pn_ref: 12.0      # m/s, PN reference speed; never above v_des (the controller clamps it)
       # Attitude reference slew governor: max |d(phi_cmd)/dt|, |d(theta_cmd)/dt|. Prevents the
       # single-cycle +-max_tilt flips that bang omega_x/omega_y into +-max_body_rate saturation.
       # Mirrors axial_jerk_max. Lower = smoother but more reference lag.
@@ -454,9 +454,10 @@ interceptor_node_relative_imm_ukf:
       vel_smooth_tc: 0.25          # s, EMA time constant on the relative-velocity estimate
       gyro_attitude_during_mission: true  # Short-horizon gyro propagation seeded from prelaunch FC attitude;
                                           # avoids acceleration-induced tilt bias during the engagement.
-                                          # Direct-attitude SITL mission overlay sets false to use FC attitude
-                                          # (the AirSim mission does so for the imm_ukf backend only; the
-                                          # leso profile keeps it true, as here).
+                                          # Since 2026-12-14 the AirSim mission script writes no tuning, so
+                                          # the simulator flies this value (true) with either backend. The
+                                          # historical imm_ukf comparison arm flew on the FC attitude: for
+                                          # that baseline pass --param estimation.gyro_attitude_during_mission=false.
       # [LESO profile] Freeze the monocular width at w_guess (the AirSim mission's setting).
       # Left free, w_est converged 0.56..0.81 run to run in AirSim (a 3x r_est scale error) and
       # mistimed every range-keyed gate; frozen, r_est rides the size channel

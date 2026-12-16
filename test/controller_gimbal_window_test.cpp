@@ -84,7 +84,8 @@ int main()
 
     // ---- 2. braking toward a low target: nose-up demand is cut to the window bound -----------
     // Target 3 m above at 30 m (elevation 5.71 deg), closing at 25 m/s: a_fwd = 2*(20-25+1.5)
-    // = -7 m/s^2 asks for a 35.5 deg nose-up tilt (already at the static 35 deg cap). With the
+    // = -7 m/s^2 asks for a 35.5 deg nose-up tilt (there is no static nose-up cap since
+    // 2026-12-14, so without the window this is the reference as it comes). With the
     // camera bound 20 deg above the nose the target may sit at most `keep` below the boresight:
     // tf >= 20 - 5.71 - 12.21 = +2.08 deg, i.e. slightly nose-DOWN.
     {

@@ -75,7 +75,7 @@ inline double boresightAzimuth(const Eigen::Matrix3d& R_b2n, const Eigen::Matrix
 // LESO backend injection (guidance.backend = "leso"): the LOS-space LESO
 // (leso_guidance.h) replaces the PN/APN lateral law and adds a bounded
 // terminal elevation term + a yaw-rate feedforward; the WHOLE tail machinery
-// (tilt caps, thrust-azimuth budget, nose-up cap, FOV clamp, EMA, slew
+// (tilt caps, thrust-azimuth budget, FOV clamp, EMA, slew
 // governor, two-channel rates, vertical-priority throttle) is shared with the
 // IMM-UKF path — default-constructed inactive => byte-identical legacy path.
 struct LesoInput {
@@ -186,7 +186,11 @@ public:
     double arrival_axial_margin_ = 1.15;
     double arrival_axial_floor_  = 4.0;
     // Speed-scheduled PN + attitude reference slew governor (v_des=20 oscillation fixes).
-    double v_pn_ref_ = 1e9;       // cap on v_fwd in PN lateral accel -> bounds effective N*v at high speed
+    // v_pn_ref: the PN proxy speed - the floor of the closing speed in the ground-launch law, the
+    // proxy itself in the airborne law - and never above v_des: the constructor clamps it
+    // (2026-12-15; the AirSim mission script used to write min(v_des, v_pn_ref) into the yaml for
+    // the same effect). The leso backend's PN runs on the ownship closing speed and reads neither.
+    double v_pn_ref_ = 1e9;       // <= v_des, m/s: bounds effective N*v at high speed
     double max_att_rate_ = 1e9;   // max |d(tilt_fwd)/dt|, |d(tilt_left)/dt| [rad/s] (slew governor)
     double last_tilt_fwd_ = 0.0;  // governor state (dedicated; axial block reuses last_t_/has_last_)
     double last_tilt_left_ = 0.0;
@@ -270,10 +274,6 @@ public:
     bool   ground_launch_ = false;
     // ...and the switch for that branch (controller.ground_launch_pn). Off = the former law everywhere.
     bool   ground_launch_pn_ = true;
-    // Max body NOSE-UP pitch the semi-strapdown gimbal can compensate (its up-travel minus the
-    // down-gaze bias): braking harder nose-up than this saturates the servo and drops the
-    // boresight below the target. 0 = unlimited.
-    double gimbal_nose_up_max_ = 35.0 * M_PI / 180.0;
     // Field-of-regard limit for a pitch-only gimbal with a body-relative MISSION window
     // (bridge: gimbal.pitch_mission_max). On the window's lower bound the camera holds a
     // direction only gimbal_window_min_ above the body nose, so once the nose rises to within
@@ -371,7 +371,7 @@ public:
           axial_jerk_max_(axial_jerk_max), enable_fov_clamp_(enable_fov_clamp),
           mount_pitch_(mount_pitch_rad),
           max_body_rate_(max_body_rate), terminal_brake_range_(terminal_brake_range),
-          v_pn_ref_(v_pn_ref), max_att_rate_(max_att_rate), att_ref_tc_(att_ref_tc),
+          v_pn_ref_(std::min(v_pn_ref, v_des_val)), max_att_rate_(max_att_rate), att_ref_tc_(att_ref_tc),
           max_tilt_terminal_rad_(max_tilt_terminal_deg * M_PI / 180.0),
           terminal_tilt_range_(terminal_tilt_range) {}
 
@@ -558,7 +558,6 @@ public:
         a_lat_bank_start_ = std::max(0.0, start_deg) * M_PI / 180.0;
         a_lat_bank_end_ = std::max(a_lat_bank_start_ + 1e-3, end_deg) * M_PI / 180.0;
     }
-    void set_gimbal_nose_up_max(double deg) { gimbal_nose_up_max_ = std::max(0.0, deg) * M_PI / 180.0; }
     // Pitch-only gimbal MISSION window: window_min_deg = 90 - gimbal.pitch_mission_max (the
     // camera-to-nose angle at the lower bound). keep_frac of the vertical half-FOV is kept
     // clear between the target and the bottom of the image.
@@ -1037,7 +1036,7 @@ public:
         const Eigen::Vector2d left_h(-std::sin(az_bore), std::cos(az_bore));
         const Eigen::Vector3d left_h3(-std::sin(az_bore), std::cos(az_bore), 0.0);
         // Rotate d about the horizontal left axis (exact at any tilt) — the pitch-plane clamp
-        // operator for the nose-up cap and the fixed-mount FOV window.
+        // operator for the field-of-regard limit and the fixed-mount FOV window.
         // The declared Eigen::Vector3d return type is REQUIRED: an auto-deduced return keeps
         // the lazy expression, which holds const& to the temporary from left_h3.cross(v)
         // destroyed at the end of the return statement — every caller then read a dangling
@@ -1050,19 +1049,14 @@ public:
         // fwd-plane tilt (the former theta_cmd).
         double tf = std::atan2(d.head<2>().dot(fwd_h), d(2));
         last_debug_.tilt_fwd_raw = tf;
-        // Nose-up cap from the gimbal's up-travel: the semi-strapdown servo saturates at its
-        // mechanical up-travel; braking harder nose-up than that drops the boresight below
-        // the target.
-        if (has_gimbal_ && gimbal_nose_up_max_ > 0.0) {
-            const double tf_min = -gimbal_nose_up_max_;
-            if (tf < tf_min) {
-                d = rotate_about_left(d, tf_min - tf);
-                tf = tf_min;
-            }
-        }
+        // No static nose-up cap: controller.gimbal_nose_up_max_deg (35 deg, "the C20S +40 deg
+        // up-travel") was an identity-mount figure removed on 2026-12-14. What bounds the
+        // nose-up tilt on a tracking gimbal is where the target is in the image - the
+        // field-of-regard limit right below - and the bridge's own MISSION window, which is
+        // the camera's pitch relative to the body on any mount.
 
-        // Field-of-regard limit (pitch-only gimbal with a body-relative MISSION window). The
-        // static cap above is blind to where the target is: with the camera on the window's
+        // Field-of-regard limit (pitch-only gimbal with a body-relative MISSION window). A
+        // plain tilt cap is blind to where the target is: with the camera on the window's
         // lower bound the boresight sits gimbal_window_min_ above the nose, i.e. at elevation
         // -tf + window_min, so the target stays inside the vertical keep zone only while
         //     los_el - (-tf + window_min) <= keep   <=>   tf >= window_min - los_el - keep.
