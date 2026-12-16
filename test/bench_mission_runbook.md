@@ -23,7 +23,8 @@ cd ~/workspace/fpv_ws
 colcon build --packages-select apm_bridge drone_interceptor
 ```
 
-(YAML 参数随包安装;改 `custom_link_parameters.yaml` / `relative_imm_ukf_params.yaml` 后同样要重建)
+(YAML 以符号链接安装(2026-12-14 核对 install/ 下为链接);改 `custom_link_parameters.yaml` /
+`relative_imm_ukf_params.yaml` 后不必重建,下次启动节点即生效。只有改了 C++/Python 源码才需要上面的 colcon build)
 
 ## 1. 环境(每个终端)
 

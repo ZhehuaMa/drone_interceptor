@@ -129,27 +129,30 @@ int main()
                      level_response, banked25_response, banked50_response);
     }
 
-    // ---- rotate_about_left materialization regression ---------------------------------------
-    // Target BEHIND the boresight (azimuth error pi) points the capped tilt demand
-    // nose-up: tf = -65 deg < the gimbal up-travel floor (default gimbal_nose_up_max_
-    // 35 deg), so the nose-up cap must rotate d up to tf_min = -35 deg and produce a
-    // finite, bounded nose-up rate command. Before the lambda's return type was
-    // materialized to Eigen::Vector3d, the lazy expression dangled and these clamps
-    // emitted garbage (1e155-class under gcc -O3, NaN under clang).
-    auto nose_up_capped = controller();
-    nose_up_capped.set_guidance_tuning(10.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
+    // ---- no static nose-up cap ---------------------------------------------------------------
+    // controller.gimbal_nose_up_max_deg (35 deg, "the C20S +40 deg up-travel") was an
+    // identity-mount figure and was removed on 2026-12-14. Target BEHIND the boresight
+    // (azimuth error pi) asks for a 65 deg nose-up tilt; the former cap rotated it up to
+    // -35 deg. Nothing limits the nose-up tilt statically any more: the reference keeps its
+    // raw tilt and every command stays finite and bounded. (The pitch-plane clamp operator
+    // is exercised where it still binds - the field-of-regard limit - in
+    // controller_gimbal_window_test.)
+    auto uncapped = controller();
+    uncapped.set_guidance_tuning(10.0, 4.0, 12.0, 0.0, 0.5, 10.0, 0.0);
     const Eigen::Vector3d behind(-30.0, 0.0, -10.0);
     const double el_behind = std::atan2(-10.0, 30.0);
-    const auto behind_cmd = nose_up_capped.compute_control(
+    const auto behind_cmd = uncapped.compute_control(
         Eigen::Matrix3d::Identity(), 0.0, M_PI, behind, Eigen::Vector3d::Zero(), el_behind,
         0.0, 0.0, 35.0, 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), el_behind);
     require(std::isfinite(behind_cmd[0]) && behind_cmd[0] >= 1.99 && behind_cmd[0] < 50.0,
-            "nose-up cap must leave a finite, bounded thrust");
-    require(std::isfinite(behind_cmd[2]) && behind_cmd[2] > -4.2 && behind_cmd[2] < -2.0,
-            "nose-up cap must clamp the tilt to the gimbal up-travel floor (materialized rotation)");
-    for (double c : {behind_cmd[1], behind_cmd[3]})
-        require(std::isfinite(c) && std::abs(c) < 10.0,
-                "nose-up cap must leave finite rate commands");
+            "an uncapped nose-up demand must leave a finite, bounded thrust");
+    require(std::abs(uncapped.last_debug_.tilt_fwd_raw + 65.0 * M_PI / 180.0) < 0.5 * M_PI / 180.0,
+            "test geometry: the raw demand is a 65 deg nose-up tilt");
+    require(uncapped.last_debug_.tilt_fwd < -60.0 * M_PI / 180.0,
+            "no static nose-up cap: the reference keeps its nose-up tilt");
+    for (double c : behind_cmd)
+        require(std::isfinite(c) && std::abs(c) < 50.0,
+                "an uncapped nose-up demand must leave finite, bounded commands");
 
     // ---- NaN r_est quarantine ---------------------------------------------------------------
     // A single NaN guidance frame must (1) still produce fully finite commands (the reference

@@ -194,7 +194,6 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("controller.max_yaw_rate", 0.0);
     this->declare_parameter<double>("controller.gimbal_window_min_deg", 0.0);
     this->declare_parameter<double>("controller.gimbal_window_keep_frac", 0.5); // fraction of the vertical half-FOV kept clear
-    this->declare_parameter<double>("controller.gimbal_nose_up_max_deg", 35.0); // max body nose-up the gimbal can compensate (C20S +40 deg up-travel minus the 5 deg down-gaze bias); 0 = unlimited
     this->declare_parameter<double>("radar.motion_gate_factor", 3.0); // widens the bbox-radar LOS gate for moving targets: bearing_tol += this * v_perp * delay / r
     this->declare_parameter<double>("controller.lateral_decay_floor", 0.4);  // Fix D: close-range a_lat floor
     this->declare_parameter<double>("controller.lateral_decay_start", 25.0); // Fix F: range lateral attenuation begins (m)
@@ -466,6 +465,14 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     double max_body_rate = this->get_parameter("physics.max_body_rate").as_double();
     double terminal_brake_range = this->get_parameter("controller.terminal_brake_range").as_double();
     double v_pn_ref = this->get_parameter("controller.v_pn_ref").as_double();
+    if (v_pn_ref > v_des) {
+        // controller.v_pn_ref is the PN proxy speed and never exceeds controller.v_des: the
+        // controller clamps it (it used to be done by the AirSim mission script, in the yaml)
+        RCLCPP_INFO(this->get_logger(),
+                    "controller.v_pn_ref %.3f m/s exceeds controller.v_des %.3f m/s: the legacy PN law's "
+                    "reference speed is %.3f m/s (the leso backend runs on the ownship closing speed)",
+                    v_pn_ref, v_des, v_des);
+    }
     double max_att_rate = this->get_parameter("controller.max_att_rate").as_double();
     double att_ref_tc = this->get_parameter("controller.att_ref_tc").as_double();
     double max_tilt_terminal_deg = this->get_parameter("physics.max_tilt_terminal_deg").as_double();
@@ -576,7 +583,6 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     controller_->set_lateral_bank_attenuation(
         this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
         this->get_parameter("controller.a_lat_bank_end_deg").as_double());
-    controller_->set_gimbal_nose_up_max(this->get_parameter("controller.gimbal_nose_up_max_deg").as_double());
     controller_->set_gimbal_window(
         this->get_parameter("controller.gimbal_window_min_deg").as_double(),
         this->get_parameter("controller.gimbal_window_keep_frac").as_double());

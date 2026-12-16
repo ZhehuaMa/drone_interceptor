@@ -75,6 +75,7 @@ LESO 后端**插入导引路径,复用全部基础设施**:
 - 修改 `airsim_intercept_mission.py`: `apply_interceptor_profile` 增加 `--guidance-backend` CLI(默认不变);报告记录 backend。
 - 标准统计命令(记忆定案): `/usr/bin/python3 src/test/sitl/airsim_intercept_mission.py --config src/test/sitl/airsim_intercept_mission.yaml --balloon-motion orbit --balloon-orbit-radius 10 --balloon-orbit-speed {2.5,5.0} --no-interactive --guidance-backend {imm_ukf,leso}`;各 N=10,比对命中率/最近距分布/相机指向误差(mission 已监督 peak_camera_error,>vFOV/2+3° 即中止——直接检验偏航锁定)。
 - **门**: orbit 5 m/s 档 LESO 命中率 ≥ 基线;2.5 m/s 档不回归;报告入 `report.json`。
+- **2026-12-14 更新(上面的命令不能再照抄)**: 任务脚本不再调参, `--guidance-backend` 已删除。leso 臂去掉该参数即可(yaml 的 `guidance.backend` 就是 leso);要与历史的 imm_ukf 基线(当时任务脚本为 imm_ukf 强制 `gyro_attitude_during_mission=false`)可比, imm_ukf 臂写 `--param guidance.backend=imm_ukf --param estimation.gyro_attitude_during_mission=false`。
 
 ### P5 收尾
 
@@ -735,7 +736,7 @@ ts7 的终止不是估计问题:载具在 20 m/s 爬升中被瞬时**真实**转
 
 #### P7 续 23: `/fpv/bbox_camera_pose` 去旋转位姿来源的 A/B 与删除(2026-11-30)
 
-**问题**:AirSim 跟踪器随每个框发布图像采集时刻的真值位姿(`/fpv/bbox_camera_pose`),节点优先用它去旋转;真机跟踪器(`drone_tracker_node.cpp`)从不发布,节点退回 `/fpv/gimbal` 流在框戳处的插值。控制律相同,变的是测量链——真机永远只走流这条路,仿真却在走另一条。
+**问题**:AirSim 跟踪器随每个框发布图像采集时刻的真值位姿(`/fpv/bbox_camera_pose`),节点优先用它去旋转;真机跟踪器(`drone_tracker_node.cpp`)从不发布,节点退回 `/fpv/gimbal` 流在框戳处的插值。控制律相同,变的是测量链——真机永远只走流这条路,仿真却在走另一条。(2026-12-15 更正:真机现用的跟踪器不是 `drone_tracker` 包;本文把它称作“真机跟踪器”是当时的说法,下同。)
 
 **两条路径的位姿差多少**(`tools/airsim_diag/bbox_pose_compare.py`,10 架次 `bbp_on`;记录器新增 `bbox_pose.csv`):
 - 全程中位 0.06°、p90 0.20°,零均值(符号均值各轴 ≤ 0.07°);流位姿比采集位姿晚 6–8 ms。查流时全部是 slerp(框戳是采集时刻,不与流样本重合),交付竞态从未改变查询结果,没有一个框因找不到位姿被丢。

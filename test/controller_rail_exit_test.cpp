@@ -71,12 +71,20 @@ namespace
     constexpr double kFovHalfV = 480.0 / kFocal;
     constexpr double kFovHalfH = 768.0 / kFocal;
 
+    AdvancedHybridController flight_controller_speeds(double v_des, double v_pn_ref);
+
     // The controller exactly as the node configures it for the AirSim interceptor profile
     // (2026-12-03 flight 15710: interceptor_parameters.yaml), minus the launch boost.
     AdvancedHybridController flight_controller()
     {
-        AdvancedHybridController c(3.5, 5.0, 5.0, 60.0, 65.0, kFovHalfV, kFovHalfH, 0.65, 12.0, true,
-                                   kPi / 2.0, 3.0, 5.0, 12.0, 2.0, 0.15, 68.0, 30.0);
+        return flight_controller_speeds(60.0, 12.0);
+    }
+
+    // ...with another controller.v_des / controller.v_pn_ref pair.
+    AdvancedHybridController flight_controller_speeds(double v_des, double v_pn_ref)
+    {
+        AdvancedHybridController c(3.5, 5.0, 5.0, v_des, 65.0, kFovHalfV, kFovHalfH, 0.65, 12.0, true,
+                                   kPi / 2.0, 3.0, 5.0, v_pn_ref, 2.0, 0.15, 68.0, 30.0);
         c.set_a_z_slew(20.0);
         c.set_lateral_decay_floor(0.4);
         c.set_lat_decay_start(25.0);
@@ -96,7 +104,6 @@ namespace
         c.set_motion_gate_factor(1.0);
         c.set_lateral_tilt_attenuation(65.0, 85.0);
         c.set_lateral_bank_attenuation(20.0, 45.0);
-        c.set_gimbal_nose_up_max(35.0);
         c.set_gimbal_window(20.0, 0.5);
         c.set_max_yaw_rate(0.15);
         return c;
@@ -454,6 +461,28 @@ namespace
                 AdvancedHybridController capped = launch_controller();
                 require(near(lateral_command(capped, launch_tick(40, 70.0, 60.0, 0.05)), 5.0 * 60.0 * 0.05 + dither(t_last)),
                         "the PN speed is capped at v_des");
+            }
+            // controller.v_pn_ref above controller.v_des (a low-speed run with the packaged 12 m/s):
+            // the reference speed follows v_des down. The controller clamps it at construction, and
+            // neither law commands more than N x v_des x LOS rate (2026-12-15; the AirSim mission
+            // script used to write min(v_des, v_pn_ref) into the yaml for the same effect).
+            {
+                AdvancedHybridController airborne = flight_controller_speeds(10.0, 12.0);
+                require(near(airborne.v_pn_ref_, 10.0), "v_pn_ref is clamped to v_des at construction");
+                require(near(flight_controller().v_pn_ref_, 12.0), "a v_pn_ref below v_des is kept as configured");
+                Inputs in = launch_tick(40, 30.0, 60.0, 0.05);
+                in.leso.backend = false;            // the airborne (legacy) law
+                require(near(lateral_command(airborne, in), legacy_n_eff(60.0) * 10.0 * 0.05 + dither(t_last)),
+                        "airborne law: the PN proxy speed is v_des when v_pn_ref is configured above it");
+                AdvancedHybridController launched = flight_controller_speeds(10.0, 12.0);
+                launched.set_launch_boost(4.0, 5.0, 2.0);
+                launched.begin_ground_launch();
+                require(near(lateral_command(launched, launch_tick(40, 2.0, 60.0, 0.05)),
+                             5.0 * 10.0 * 0.05 + dither(t_last)),
+                        "launch law: the v_pn_ref floor cannot lift the PN speed above v_des");
+                require(near(lateral_command(launched, launch_tick(40, 30.0, 60.0, 0.05)),
+                             5.0 * 10.0 * 0.05 + dither(t_last)),
+                        "launch law: a closing speed above both is still capped at v_des");
             }
         }
 

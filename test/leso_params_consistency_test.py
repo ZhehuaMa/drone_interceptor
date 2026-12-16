@@ -17,7 +17,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
+from collections import Counter
 
 import yaml
 
@@ -130,17 +132,26 @@ def _constant(node, env):
     raise ValueError("decided at run time")
 
 
-def mission_profile(source):
-    """What airsim_intercept_mission.py's apply_interceptor_profile writes into the node's
-    parameters as a constant, read from its source (the module needs the simulator to import):
-    every constant `params[...] = ...` - also through params.setdefault(...) and through an
-    alias such as `controller = params["controller"]` - in source order, so a later assignment
-    wins, as at run time, plus the dictionary it updates `leso` with. What the CLI decides is not
-    a constant and is left out. {dotted key: value}."""
+UNKNOWN = "<unknown>"   # a write whose keys cannot be read from the source
+
+
+def mission_writes(source):
+    """Every parameter write of airsim_intercept_mission.py's apply_interceptor_profile, read from
+    its source (the module needs the simulator to import): [(line, dotted key, value)] in source
+    order, the value None when it is decided at run time (the CLI), and the key UNKNOWN for a write
+    form whose keys the source does not spell out. Seen: `params["a"]["b"] = ...` through any alias of a branch
+    (`controller = params["controller"]`), `params.setdefault("a", {})["b"] = ...`,
+    `params["a"].update({...})` / `.update(name)` / `.update(k=v)`, `branch.pop("k")`,
+    `put(section, key, value)` (its writer of the simulator's values since 2026-12-14),
+    augmented assignment and a rebinding of `params` or of an alias. A constant value is
+    evaluated (literals, lists, module constants such as SIM_TARGET_WIDTH_M). What the guard
+    needs is the SET of keys: a tuning value can slip past a constants-only reader through any
+    of the run-time forms (2026-12-14 review)."""
     tree = ast.parse(source)
     constants, aliases = {}, {}
     for statement in tree.body:
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 \
+                and isinstance(statement.targets[0], ast.Name):
             try:
                 constants[statement.targets[0].id] = _constant(statement.value, constants)
             except (AttributeError, KeyError, ValueError):
@@ -148,30 +159,66 @@ def mission_profile(source):
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                     and node.name == "apply_interceptor_profile")
     writes = []
+
+    def value_of(node):
+        try:
+            return _constant(node, constants)
+        except (AttributeError, KeyError, ValueError):
+            return None          # decided at run time
+
+    def dict_keys(lineno, prefix, dictionary):
+        if isinstance(dictionary, ast.Dict):
+            for key, value in zip(dictionary.keys, dictionary.values):
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    writes.append((lineno, prefix + key.value, value_of(value)))
+                else:
+                    writes.append((lineno, UNKNOWN, None))
+        else:
+            writes.append((lineno, UNKNOWN, None))     # update(name), update(**something)
+
     for node in _walk(function):
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            if isinstance(node.targets[0], ast.Name):          # an alias of a branch of params
+            if isinstance(node.targets[0], ast.Name):
                 path = _params_path(node.value, aliases)
                 if path is not None:
                     aliases[node.targets[0].id] = path
+                elif node.targets[0].id == "params" or node.targets[0].id in aliases:
+                    writes.append((node.lineno, UNKNOWN, None))   # params = {**params, ...}
                 continue
             path = _params_path(node.targets[0], aliases)
+            if path is not None:
+                writes.append((node.lineno, ".".join(path), value_of(node.value)))
+        elif isinstance(node, ast.AugAssign):
+            path = _params_path(node.target, aliases)
+            if path is not None:
+                writes.append((node.lineno, ".".join(path), None))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in ("update", "pop") and (node.args or node.keywords):
+            path = _params_path(node.func.value, aliases)
             if path is None:
-                continue
-            try:
-                writes.append((node.lineno, ".".join(path), _constant(node.value, constants)))
-            except (KeyError, ValueError):
-                pass          # decided by the CLI (v_des, --target-width, the backend, ...)
-        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-              and node.func.attr == "update" and node.args and isinstance(node.args[0], ast.Dict)
-              and "leso" in ast.unparse(node.func.value)):
-            try:
-                writes += [(node.lineno, "leso." + key.value, _constant(value, constants))
-                           for key, value in zip(node.args[0].keys, node.args[0].values)]
-            except (AttributeError, KeyError, ValueError):
-                pass          # a value decided at run time: nothing to compare
+                continue                 # something that is not the parameter tree
+            prefix = ".".join(path + ("",))
+            if node.func.attr == "update":
+                for arg in node.args:
+                    dict_keys(node.lineno, prefix, arg)
+                if node.keywords:
+                    writes.append((node.lineno, UNKNOWN, None))     # update(k=v): keys not in a dict literal
+            elif node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                writes.append((node.lineno, prefix + node.args[0].value, None))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "put" \
+                and len(node.args) == 3:
+            if all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args[:2]):
+                writes.append((node.lineno, f"{node.args[0].value}.{node.args[1].value}",
+                               value_of(node.args[2])))
+            else:
+                writes.append((node.lineno, UNKNOWN, None))
+    return sorted(writes, key=lambda write: write[0])
+
+
+def mission_profile(source):
+    """{dotted key: value} of mission_writes(): every key ever written, the last value winning."""
     profile = {}
-    for _, name, value in sorted(writes, key=lambda write: write[0]):
+    for _, name, value in mission_writes(source):
         profile[name] = value
     return profile
 
@@ -337,6 +384,14 @@ class LesoParamsConsistencyTest(unittest.TestCase):
     # What the AirSim mission writes that is not a profile value: decided per run (a scripted
     # hover handover) or a diagnostics stream for the recorder.
     MISSION_ONLY = ("controller.standing_start", "leso.debug_topic")
+    # Everything the AirSim mission writes into the node's parameters (2026-12-14, the user's
+    # decision that it does not tune the nodes): the simulator's sensors, its balloon and the two
+    # MISSION_ONLY keys. controller.v_des is the one tuning it still sets, per run (--guidance-speed).
+    MISSION_WRITES = {"imu_bias", "camera.width_px", "camera.height_px", "camera.fov_deg",
+                      "camera.intrinsics",                    # popped: the yaml's would outrank fov_deg
+                      "estimation.freeze_width", "estimation.w_guess", "leso.aim_drop_m",
+                      "controller.v_des",                   # --guidance-speed: the one tuning key, per run
+                      *MISSION_ONLY}
     # Keys whose value in the profile is the REAL machine's and cannot equal the simulator's
     # (2026-12-07, the user's values): the mission must still write the simulator's own value for
     # each, so that the real one never reaches a simulator flight.
@@ -348,44 +403,84 @@ class LesoParamsConsistencyTest(unittest.TestCase):
 
     def test_profile_matches_airsim_mission(self):
         """The real machine and the AirSim simulator fly one set of control parameters
-        (2026-12-07): the profile's leso.* and [LESO profile] keys are what the AirSim mission's
-        apply_interceptor_profile writes for a leso run. The mission script still writes the same
-        values on top of this file, so a simulator flight hides a divergence between the two -
-        this is what catches one. The exceptions are the simulator's sensors and what depends on
-        them: its IMU is bias-free, so the mission zeroes imu_bias instead of inheriting the real
-        machine's calibration; and the keys in REAL_MACHINE_ONLY differ by design (they depend on
-        the camera or on the target), so there only the mission's writing them is checked."""
+        (2026-12-07) - and since 2026-12-14 that is guaranteed by the mission script writing none
+        of them: drone_interceptor's tuning is this file's and nothing else (user decision). The
+        mission writes only the simulator's sensors (a bias-free IMU: imu_bias zeroed; the image
+        it delivers: the camera), the simulator's balloon (estimation.w_guess, frozen there;
+        leso.aim_drop_m) and what it decides per run (controller.v_des through --guidance-speed,
+        the handover's standing start, the diagnostics topic). Until that day it rewrote the
+        leso.* block, the gimbal window, the heading-rate limit and more from its own code, and
+        this test had to compare the two copies."""
         if not MISSION_SCRIPT.is_file():
             self.skipTest(f"{MISSION_SCRIPT} not found: the AirSim mission script sits next to "
                           "the workspace")
         mission = mission_profile(MISSION_SCRIPT.read_text())
-        for name in self.MISSION_ONLY:
-            self.assertIn(name, mission, f"{name}: the mission no longer sets it - drop it from MISSION_ONLY")
         self.assertEqual(mission.get("imu_bias"), [0.0, 0.0, 0.0],
                          "the simulator's IMU is bias-free: the AirSim mission must zero the real "
                          "machine's imu_bias, whatever this file carries")
-        self.assertNotIn("controller.v_des", mission, "a CLI-decided value must not be read as a constant")
+        self.assertIn("controller.v_des", mission, "the mission sets controller.v_des (--guidance-speed)")
+        self.assertIsNone(mission["controller.v_des"], "a CLI-decided value must not be read as a constant")
+        self.assertNotIn(UNKNOWN, mission, "a parameter write whose keys the source does not spell out")
+        # ...and each of them exactly once: a second write to an allowed key (say v_des += 1, or a
+        # hard-coded v_des ahead of the --guidance-speed one) would not change the set above
+        self.assertEqual(Counter(key for _, key, _ in mission_writes(MISSION_SCRIPT.read_text())),
+                         Counter({key: 1 for key in self.MISSION_WRITES}),
+                         "a simulator value must be written by exactly one statement")
         params = dict(leaves(yaml.safe_load(YAML.read_text())
                              ["interceptor_node_relative_imm_ukf"]["ros__parameters"]))
         for name in self.REAL_MACHINE_ONLY:
             self.assertIn(name, mission, f"{name}: the AirSim mission no longer writes the simulator's value - "
                                          "a simulator flight would take the real machine's from the profile")
-        compared = 0
-        for name, value in sorted(mission.items()):
-            if name in self.MISSION_ONLY or name == "imu_bias":
-                continue
-            self.assertIn(name, params, f"{name}: the AirSim mission sets it, the profile does not carry it")
-            self.assertIs(type(params[name]), type(value), f"{name}: parameter type")
-            if name in self.REAL_MACHINE_ONLY:
-                continue        # the profile carries the real machine's value here, by design
-            self.assertEqual(params[name], value,
-                             f"{name}: profile {params[name]!r} != AirSim mission {value!r}")
-            compared += 1
-        self.assertIn("leso.wo", mission)
-        self.assertIn("controller.max_yaw_rate", mission)
-        self.assertGreaterEqual(compared, 20, f"only {compared} mission values were compared with the profile")
-        self.assertGreaterEqual(sum(name.startswith("leso.") for name in mission), 10,
-                                "the parser found too little of the mission's leso block")
+        self.assertEqual(set(mission), self.MISSION_WRITES,
+                         "the mission must write exactly the simulator's values and nothing else: the "
+                         "tuning belongs in this file (or --param for a per-run change)")
+        # the tuning this file carries is what a simulator flight flies: leso, the gimbal window,
+        # the heading-rate limit, the speed caps
+        for name in ("leso.wo", "leso.N", "controller.gimbal_window_min_deg", "controller.max_yaw_rate",
+                     "controller.v_pn_ref", "physics.v_climb", "controller.turn_radius_cap_factor",
+                     "estimation.gyro_attitude_during_mission", "controller.visual_speed_slope"):
+            self.assertIn(name, params, name)
+            self.assertNotIn(name, mission, f"{name}: the mission must leave it to this file")
+
+    def test_mission_profile_guard_sees_every_write_form(self):
+        """The guard above is only as good as its reader: each way of writing a tuning value into the
+        parameter tree must show up, constant or not (2026-12-14 review: the constants-only reader
+        skipped every run-time form, so the old mission code would have passed it)."""
+        def profile_of(body):
+            source = ("SIM = 1.3\nparams = None\n"
+                      "def apply_interceptor_profile(params, args, overrides=()):\n"
+                      + textwrap.indent(textwrap.dedent(body), "    ") + "\n")
+            return mission_profile(source)
+        self.assertEqual(profile_of("put('estimation', 'w_guess', SIM)"), {"estimation.w_guess": 1.3})
+        self.assertEqual(profile_of("params['imu_bias'] = [0.0, 0.0, 0.0]"), {"imu_bias": [0.0, 0.0, 0.0]})
+        self.assertEqual(profile_of("put('controller', 'v_des', args.guidance_speed)"),
+                         {"controller.v_des": None})
+        # every run-time form the old mission code used, or a maintainer might reach for
+        self.assertEqual(profile_of("params['controller']['max_yaw_rate'] = 0.15"),
+                         {"controller.max_yaw_rate": 0.15})
+        self.assertEqual(profile_of("params.setdefault('leso', {})['wo'] = args.wo"), {"leso.wo": None})
+        self.assertEqual(profile_of(
+            "controller = params['controller']\ncontroller['v_pn_ref'] = min(1.0, 2.0)"),
+            {"controller.v_pn_ref": None})
+        self.assertEqual(profile_of("params['leso'].update({'wo': 8.0, 'N': args.n})"),
+                         {"leso.wo": 8.0, "leso.N": None})
+        self.assertEqual(profile_of("params['leso'].update(LESO_VALUES)"), {UNKNOWN: None})
+        self.assertEqual(profile_of("params['leso'].update(wo=8.0)"), {UNKNOWN: None})
+        self.assertEqual(profile_of("put(section, key, 1.0)"), {UNKNOWN: None})
+        self.assertEqual(profile_of("params = {**params, 'leso': {'wo': 8.0}}"), {UNKNOWN: None})
+        self.assertEqual(profile_of("params['controller']['v_des'] += 1.0"), {"controller.v_des": None})
+        self.assertEqual(profile_of("params.setdefault('camera', {}).pop('intrinsics', None)"),
+                         {"camera.intrinsics": None})
+        # ...and what is not the parameter tree stays invisible
+        self.assertEqual(profile_of("local = {'wo': 9.0}\nlocal['wo'] = 1.0\nlocal.update({'N': 5.0})"), {})
+        # a second write to an allowed key changes no key set: it shows in the write list
+        self.assertEqual([key for _, key, _ in mission_writes(
+            "def apply_interceptor_profile(params, args):\n"
+            "    put('controller', 'v_des', args.v_des)\n"
+            "    params['controller']['v_des'] += 1.0\n")], ["controller.v_des", "controller.v_des"])
+        if MISSION_SCRIPT.is_file():
+            self.assertNotIn(UNKNOWN, mission_profile(MISSION_SCRIPT.read_text()),
+                             "the AirSim mission writes a parameter whose keys its source does not spell out")
 
     def test_image_speed_cap_is_camera_and_target_independent(self):
         """controller.visual_speed_slope (2026-12-08, at the user's request that the per-pixel
@@ -412,8 +507,8 @@ class LesoParamsConsistencyTest(unittest.TestCase):
                                msg="the gain the node derives for this camera and target")
         if MISSION_SCRIPT.is_file():
             mission = mission_profile(MISSION_SCRIPT.read_text())
-            self.assertEqual(mission.get("controller.visual_speed_slope"), slope,
-                             "the AirSim mission writes the same slope")
+            self.assertNotIn("controller.visual_speed_slope", mission,
+                             "the slope is this file's: the AirSim mission does not write it")
             self.assertNotIn("controller.visual_speed_gain", mission,
                              "a per-pixel gain would be ignored while the slope is set")
 

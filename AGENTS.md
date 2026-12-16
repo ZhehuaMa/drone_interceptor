@@ -195,15 +195,21 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
   `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
 - `config/relative_imm_ukf_params.yaml` is the REAL machine's profile since 2026-12-07:
   `leso.*` and the keys marked `[LESO profile]` are the control parameters the AirSim mission
-  flies, synced from the mission script's `apply_interceptor_profile` (which still writes the
-  same values on top of the yaml - keep them equal; `test_profile_matches_airsim_mission` in
-  `test/leso_params_consistency_test.py` checks it whenever `betaflight/` sits next to the
-  workspace). Not the same on the two sides, by design: `camera.*` and `imu_bias` (the
-  vehicle's: real camera intrinsics, calibrated accelerometer bias) and what scales with the
-  mission or the target - `controller.v_des`, `estimation.w_guess` (the target's effective
-  visual width), `leso.aim_drop_m` (where the hit point sits below the box). A simulator must
-  not inherit those: the AirSim mission writes the simulator camera (`--img-w/--img-h/--hfov`),
-  `[0, 0, 0]` and its own values of those keys into the profile it generates,
+  flies. Since 2026-12-14 (user decision) the mission script does not tune the nodes: this file
+  is the only source of the interceptor's tuning and `apm_bridge/parameters/sitl_parameters.yaml`
+  of the bridge's (gimbal mount, travel, AIM, MISSION window, tracking loop), and
+  `test_profile_matches_airsim_mission` in `test/leso_params_consistency_test.py` checks, whenever
+  `betaflight/` sits next to the workspace, that `apply_interceptor_profile` writes nothing but
+  the simulator's values. (Until then it rewrote the leso block, the gimbal window, the
+  heading-rate limit and more from its own code - and wrote a tracking loop of the bridge's too,
+  140 deg/s with no feedforward against the vehicle's 600 and 1.0, which is how the simulator
+  stayed healthy while the vehicle could not track below its AIM line.) Not the same on the two
+  sides, by design: `camera.*` and `imu_bias` (the vehicle's: real camera intrinsics, calibrated
+  accelerometer bias) and what scales with the mission or the target - `controller.v_des`,
+  `estimation.w_guess` (the target's effective visual width), `leso.aim_drop_m` (where the hit
+  point sits below the box). A simulator must not inherit those: the AirSim mission writes the
+  simulator camera (`--img-w/--img-h/--hfov`), `[0, 0, 0]`, `--guidance-speed` and its own
+  values of those keys (the balloon's) into the profile it generates - and nothing else,
   `launch_relative_imm_ukf.py` zeroes `imu_bias` for `use_simulation:=true`, and the
   ROS harness runs on a frozen copy of the former profile, `config/harness_params.yaml`
   (`run_scenario.sh`, `run_one.sh`, `sweep_fov.py`; the simulator's image model reads it through

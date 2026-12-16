@@ -763,7 +763,6 @@ class AdvancedHybridController:
         self.az_priority_max = np.deg2rad(12.0)   # off-LOS thrust-azimuth bound at 90 deg tilt (pointing priority)
         self.a_lat_tilt_start = np.deg2rad(65.0)  # lateral-authority attenuation window, in sin(pitch)
         self.axial_deadband = 1.5                 # m/s, coast band around v_des_eff (mirror C++)
-        self.gimbal_nose_up_max = np.deg2rad(85.0)  # max body nose-up the gimbal can compensate (C20S: 35; 0 = unlimited)
         self.a_lat_tilt_end = np.deg2rad(85.0)    # ... and end (a_lat -> 0); shallow-pitch banking untouched
         self.terminal_brake_range = CTRL_TERM_BRAKE_RANGE
         self.K_pitch = 1.2
@@ -1077,14 +1076,6 @@ class AdvancedHybridController:
             return (v * np.cos(angle) + np.cross(left_h3, v) * np.sin(angle)
                     + left_h3 * float(np.dot(left_h3, v)) * (1.0 - np.cos(angle)))
         tf = np.arctan2(float(np.dot(d[0:2], fwd_h)), d[2])
-        # Nose-up cap from the gimbal's up-travel: the semi-strapdown servo can only compensate
-        # so much nose-up body pitch (servo_cmd = -pitch + bias saturates at the mechanical max);
-        # braking harder nose-up than that drops the boresight below the target.
-        if self.has_gimbal and self.gimbal_nose_up_max > 0.0:
-            tf_min = -(self.gimbal_nose_up_max - self.gimbal_bias)
-            if tf < tf_min:
-                d = rotate_about_left(d, tf_min - tf)
-                tf = tf_min
         if self.enable_fov_clamp and not self.has_gimbal and not target_behind:
             # Fixed-mount only: boresight elev = theta + mount_pitch, so clamp the forward tilt to
             # keep the target within fov_keep vertically. With the semi-strapdown gimbal the
