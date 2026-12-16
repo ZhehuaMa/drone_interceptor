@@ -314,7 +314,7 @@ interceptor_node_relative_imm_ukf:
       # an AirSim batch without the limit a 2-5 deg bearing error at activation grew into a
       # 38-46 deg boresight swing and 57-61 deg of bank (2026-11-25), and the 24 hits never
       # commanded more than 8 deg/s of yaw. A controller limit: it binds both backends.
-      max_yaw_rate: 0.5
+      max_yaw_rate: 0.15
       # FOV keep-in-frame guard
       # Gimbal altitude corrections only reinforce the target's relative-height direction:
       # an upper target below the boresight cannot override a ground-launch climb with descent.
