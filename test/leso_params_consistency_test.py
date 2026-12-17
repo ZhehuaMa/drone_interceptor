@@ -355,6 +355,71 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertEqual(controller.count("launch_pending_ = true;"), 1,
                          "only begin_ground_launch arms the boost")
 
+    def test_standing_start_climb_margin(self):
+        """controller.standing_start_climb_margin (2026-12-17): the from-rest climb bound of a
+        standing start. It is a controller member, not a LesoParams one, so the declared default
+        is pinned against the controller's own here (a profile that omits the key must get the same
+        value either way), together with its forwarding and its record. The record matters for the
+        speed cap and the bank taper as well: since the profile and the declared defaults differ
+        for them, a profile that omits them runs the former law, and [LESO-CFG] - the log's
+        effective configuration - must say so."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        controller = (ROOT / "src" / "advanced_hybrid_controller.h").read_text()
+        name = "controller.standing_start_climb_margin"
+        self.assertIn(name, decl)
+        self.assertEqual(as_number(decl[name][1]), 2.5)
+        self.assertRegex(controller, r"double\s+standing_start_climb_margin_ = 2\.5;")
+        self.assertEqual(node.count(
+            'controller_->set_standing_start_climb_margin(\n'
+            '        this->get_parameter("controller.standing_start_climb_margin").as_double());'), 1,
+            "the margin must reach the controller, once")
+        self.assertIn("if (!std::isfinite(v) || v < 0.0)\n"
+                      "            throw std::invalid_argument(\"standing-start climb margin must be finite and nonnegative\");",
+                      controller, "the margin must be validated before it reaches the law")
+        self.assertEqual(node.count('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f"'), 1)
+        record = node.split('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f",', 1)[1].split(");", 1)[0]
+        self.assertEqual(re.findall(r'get_parameter\("([^"]+)"\)', record)[-4:],
+                         ["controller.turn_radius_cap_factor", "controller.a_lat_bank_start_deg",
+                          "controller.a_lat_bank_end_deg", "controller.standing_start_climb_margin"],
+                         "the record must end with those four parameters, in the format's order")
+        # the bound itself is a standing start's, never a ground launch's or an airborne mission's
+        self.assertRegex(controller, r"if \(standing_start_ && ground_launch_pn_ && standing_start_climb_margin_ > 0\.0 && dz_target != 0\.0 &&")
+        self.assertEqual(controller.count("standing_start_ = true;"), 1, "only begin_standing_start latches it")
+        self.assertEqual(len(re.findall(r"^\s+standing_start_ = false;", controller, re.M)), 2,
+                         "cleared with the launch state, and by a ground launch")
+
+    def test_elevation_along_los_forwarding(self):
+        """leso.el_along_los / LesoInput::a_el_max (2026-12-16): the elevation command's along-LOS
+        part. The flag is a node member, not a LesoParams one, so test_declared_defaults_equal_struct_defaults
+        cannot see it, and test_every_declared_parameter_is_read only asks for the get_parameter
+        text. In the adversarial review of the first version deleting either forwarding line left
+        every test green while [LESO-CFG] elLos=1 and the generated profile reported the flag on."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        header = (ROOT / "src" / "interceptor_node_relative_imm_ukf.h").read_text()
+        controller = (ROOT / "src" / "advanced_hybrid_controller.h").read_text()
+        self.assertIn("leso.el_along_los", decl)
+        self.assertEqual(decl["leso.el_along_los"][0], "bool")
+        self.assertEqual(as_number(decl["leso.el_along_los"][1]), 0.0,
+                         "off by default: a profile that omits the key keeps the vertical part alone")
+        self.assertRegex(header, r"bool\s+leso_el_along_los_ = false;")
+        self.assertIn('leso_el_along_los_ = this->get_parameter("leso.el_along_los").as_bool();', node)
+        self.assertEqual(node.count("leso_in.el_along_los = leso_el_along_los_;"), 1,
+                         "the flag must reach the controller's LesoInput")
+        self.assertEqual(node.count("leso_in.a_el_max = leso_params_.a_lat_max;"), 1,
+                         "the along-LOS bound is the observer's per-channel clamp")
+        self.assertRegex(controller, r"bool\s+el_along_los = false;")
+        # the record of what ran: [LESO-CFG] prints the two new switches once, from the same members
+        self.assertEqual(node.count("(int)p.az_zenith_cos2, (int)leso_el_along_los_,"), 1)
+        self.assertEqual(node.count("zen2=%d elLos=%d"), 1)
+        # the stack copies its parameters by value: every leso.* read-back must come BEFORE
+        # setParams, or the stack runs at the struct default while [LESO-CFG] prints the parameter
+        # (that trap closed an SFT test series on 2026-11-20)
+        last_read_back = max(m.start() for m in re.finditer(r"\n\s*p\.\w+ = this->get_parameter\(", node))
+        self.assertLess(last_read_back, node.index("leso_.setParams(p);"),
+                        "a leso.* parameter is read back after leso_.setParams(p)")
+
     def test_launch_defaults_equal_profile(self):
         """launch.*: the node's declared defaults are the profile's values - they are what runs when
         a profile omits a key (the bench profile sets only enable)."""

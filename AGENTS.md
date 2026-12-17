@@ -57,7 +57,7 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   (the hold, the fallback exits), `test/controller_rail_exit_test.cpp` (bit identity of an airborne
   engagement, of the boost without an accelerometer reading and of the observer stack against a
   table recorded from commit 948629b, plus the ground-launch-only guidance branches).
-- **From-rest lateral settings** - for a mission that began from rest: on the launcher, which the
+- **From-rest settings** - for a mission that began from rest: on the launcher, which the
   node decides at the trigger from the landed state, or hovering, which is declared with
   `controller.standing_start` (an RC takeoff and hover handover; the node carries no velocity before
   the trigger, so it cannot see rest for itself - off wherever missions start in the air moving, and
@@ -71,8 +71,19 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   `LesoStack::reset(t, from_rest)`). Pre-strike miss median 0.12 m against 0.33 m without
   (2026-12-03, latch launches). Hover handover into a 20 m orbit at 5 m/s engaged at the orbit's
   far point (2026-12-07, interleaved): 3 of 3 hits, lateral offset median 0.24 m, miss median 0.34 m,
-  against 2 of 3, 0.85 m, 0.89 m with the former airborne law. All three off = the former law
-  everywhere. Tests: `test/controller_rail_exit_test.cpp` section 6, `test_standing_start`.
+  against 2 of 3, 0.85 m, 0.89 m with the former airborne law. All three off = the former lateral
+  law everywhere.
+  A fourth from-rest law is the standing start's alone (2026-12-17, SIMULATOR EVIDENCE ONLY):
+  `controller.standing_start_climb_margin` (default 2.5, 0 = off, under `controller.ground_launch_pn`)
+  holds the cascade's climb during the quarantine to margin x (own horizontal speed along the
+  sight line) x height error / horizontal range - the collision course's climb rate - instead of
+  `physics.v_climb` from the first tick, which put a hovering craft 25 m above the course within
+  3 s (AirSim, hover handover, orbit 20 m at 5 m/s). The craft keeps its handover altitude for
+  about its first second, nose down 20-25 deg to accelerate: check the ground clearance at the
+  handover altitude before the first real one. The profile's `controller.standing_start` is false:
+  a real hover handover must pass it true (the simulator's mission script writes it).
+  Tests: `test/controller_rail_exit_test.cpp` section 6, `test_standing_start`,
+  `test/controller_standing_start_climb_test.cpp`, `test_standing_start_climb_margin`.
 - **Observability dither close-gates** (3 conditions, ALL must hold to dither): estimated range >
   `controller.dither_min_range`; bbox < `controller.dither_max_bbox` px (direct observable,
   immune to the (W, range) scale error that blinds the range gate — a large bbox = good size-SNR /

@@ -233,6 +233,9 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // lateral laws as a ground launch, without the boost. Off = every airborne mission keeps the
     // former law (it must be off wherever missions start in the air moving).
     this->declare_parameter<bool>("controller.standing_start", false);
+    // ...and how many times the collision course's climb rate that standing start's climb may
+    // run at while the observer is in its launch quarantine (0 = the climb unbounded, as before).
+    this->declare_parameter<double>("controller.standing_start_climb_margin", 2.5);
     this->declare_parameter<double>("controller.target_axial_feedforward_limit", 0.0);
     this->declare_parameter<double>("controller.K_apn", 0.8);
     this->declare_parameter<double>("controller.K_apn_max_range", 40.0);
@@ -274,7 +277,7 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("leso.d_ff_gain", 0.0);      // d-hat feedforward (default OFF)
     this->declare_parameter<double>("leso.b0_ff_gate", 0.10);    // d-hat ff close-range gate
     this->declare_parameter<double>("leso.a_ff_max", 4.0);       // m/s^2 d-hat ff clamp
-    this->declare_parameter<double>("leso.a_lat_max", 12.0);     // m/s^2 per-channel clamp (harness; AirSim yaml 8)
+    this->declare_parameter<double>("leso.a_lat_max", 12.0);     // m/s^2 per-channel clamp (the harness profile's; the vehicle profile carries its own - [LESO-CFG] alat= says which)
     this->declare_parameter<double>("leso.eta_gain_cap", 2.5);   // 1/s, cap on eta in N*eta
     this->declare_parameter<double>("leso.eta_atten_lo", 1.0);   // eta-keyed close attenuation
     this->declare_parameter<double>("leso.eta_atten_hi", 3.0);
@@ -285,6 +288,9 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // fast; 2026-12-03). Applied when the stack is reset for a ground-launch mission, nowhere else.
     this->declare_parameter<double>("leso.ground_launch_att_floor_az", 1.0);    // authority floor in place of the ramp's 0.15 start
     this->declare_parameter<double>("leso.ground_launch_atten_floor_az", 0.7);  // eta-keyed close-attenuation floor (leso.atten_floor otherwise)
+    // Azimuth zenith guard: cos^2(el) as before (true) or the kinematic single cos(el) (see
+    // LesoParams::az_zenith_cos2).
+    this->declare_parameter<bool>("leso.az_zenith_cos2", true);
     this->declare_parameter<double>("leso.x2_deadband", 0.015);  // rad/s (harness; AirSim yaml 0.03)
     this->declare_parameter<double>("leso.x2_ctrl_tau", 0.02);   // s, EMA on control-side lam_dot (harness; AirSim yaml 0.35)
     this->declare_parameter<double>("leso.d_max", 15.0);         // rad/s^2 x3 clamp
@@ -338,6 +344,8 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     this->declare_parameter<double>("leso.sft_bpx_on", 40.0);  // px range gate
     // Elevation PN as the vertical law (see LesoInput.vertical_pn).
     this->declare_parameter<bool>("leso.vertical_pn", true);
+    // The elevation command's along-LOS part -a_el*sin(el) (see LesoInput.el_along_los).
+    this->declare_parameter<bool>("leso.el_along_los", false);
     // Aim-point vertical offset [m]: the guidance aims this far BELOW the visual
     // (bbox-centre) point. The AirSim balloon's envelope centre sits 0.675 m above
     // the pawn origin that the mission scores (mesh offset 45 cm x actor scale 1.5;
@@ -511,6 +519,8 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         this->get_parameter("controller.dither_max_bbox").as_double());
     controller_->set_ground_launch_pn(this->get_parameter("controller.ground_launch_pn").as_bool());
     standing_start_ = this->get_parameter("controller.standing_start").as_bool();
+    controller_->set_standing_start_climb_margin(
+        this->get_parameter("controller.standing_start_climb_margin").as_double());
     launch_enable_ = this->get_parameter("launch.enable").as_bool();
     launch_thrust_g_ = this->get_parameter("launch.thrust_g").as_double();
     launch_release_accel_ = this->get_parameter("launch.release_accel").as_double();
@@ -623,6 +633,7 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         // reset for a mission that began with a ground launch.
         p.ground_launch_att_floor_az = this->get_parameter("leso.ground_launch_att_floor_az").as_double();
         p.ground_launch_atten_floor_az = this->get_parameter("leso.ground_launch_atten_floor_az").as_double();
+        p.az_zenith_cos2 = this->get_parameter("leso.az_zenith_cos2").as_bool();
         if (!std::isfinite(p.ground_launch_att_floor_az) || p.ground_launch_att_floor_az < 0.0 ||
             p.ground_launch_att_floor_az > 1.0 ||
             !std::isfinite(p.ground_launch_atten_floor_az) || p.ground_launch_atten_floor_az < 0.0 ||
@@ -666,6 +677,7 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         p.sft_a_brk = this->get_parameter("leso.sft_a_brk").as_double();
         p.sft_bpx_on = this->get_parameter("leso.sft_bpx_on").as_double();
         leso_vertical_pn_ = this->get_parameter("leso.vertical_pn").as_bool();
+        leso_el_along_los_ = this->get_parameter("leso.el_along_los").as_bool();
         leso_aim_drop_ = this->get_parameter("leso.aim_drop_m").as_double();
         p.sft_k_ax = this->get_parameter("leso.sft_k_ax").as_double();
         p.sft_a_ax_max = this->get_parameter("leso.sft_a_ax_max").as_double();
@@ -714,8 +726,11 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
         RCLCPP_INFO(this->get_logger(),
             "[LESO-CFG] wo=%.2f N=%.2f N_low=%.2f ldot=[%.2f,%.2f] tau=%.3f dead=%.4f alat=%.1f "
             "apn=%.2f qrn=%.2f estLos=%d vertPn=%d aimDrop=%.3f sft=%d eta_on=%.2f a_brk=%.2f "
-            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d stand=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f "
-            "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f",
+            "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d stand=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f zen2=%d elLos=%d "
+            "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f "
+            // the controller values a profile that omits them runs at the declared (former)
+            // defaults for: speed cap, bank taper, the standing start's climb bound
+            "cap=%.2f bank=%.0f/%.0f ssClimb=%.2f",
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
             p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
@@ -725,12 +740,16 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
             (int)this->get_parameter("estimation.gyro_attitude_during_mission").as_bool(),
             this->get_parameter("estimation.w_guess").as_double(),
             (int)this->get_parameter("estimation.freeze_width").as_bool(), leso_yaw_ff_gain_,
-            leso_el_term_max_,
+            leso_el_term_max_, (int)p.az_zenith_cos2, (int)leso_el_along_los_,
             p.eta_estimator == leso::LesoParams::EtaEstimator::Slope ? "slope" : "kalman",
             p.b0_source == leso::LesoParams::B0Source::SizeEta ? "size_eta"
                 : p.b0_source == leso::LesoParams::B0Source::SizeMedian ? "size_median" : "eta",
             p.eta_window_min, p.eta_window_max, p.eta_window_gain, p.eta_reject_sigma, p.eta_carry_max,
-            p.eta_size_tau);
+            p.eta_size_tau,
+            this->get_parameter("controller.turn_radius_cap_factor").as_double(),
+            this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
+            this->get_parameter("controller.a_lat_bank_end_deg").as_double(),
+            this->get_parameter("controller.standing_start_climb_margin").as_double());
     }
     radar_topic_target_ = this->get_parameter("radar.topic_target").as_string();
     radar_topic_own_ = this->get_parameter("radar.topic_interceptor").as_string();
@@ -1974,13 +1993,19 @@ void InterceptorNodeRelativeIMMUKF::control_timer_callback() {
                 }
                 leso_in.yaw_rate_ff = clamp(ff, -leso_yaw_ff_max_, leso_yaw_ff_max_);
                 leso_in.el_term_max = leso_el_term_max_;
+                leso_in.el_along_los = leso_el_along_los_;
+                leso_in.a_el_max = leso_params_.a_lat_max;
                 RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), THROTTLE_INTERVAL_MS * 2,
                     "[LESO] az=%.3f el=%.3f x2=[%+.3f %+.3f] d=[%+.2f %+.2f] eta=%.2f b0=%.3f "
-                    "a=[%+.1f %+.1f] att=%.2f L_nom=%.2f sft=%d aR=%+.1f elZ=%+.1f",
+                    "a=[%+.1f %+.1f] att=%.2f L_nom=%.2f sft=%d aR=%+.1f elZ=%+.1f aL=%+.1f",
                     lout.lam_az, lout.lam_el, lout.lam_az_dot, lout.lam_el_dot,
                     lout.d_az, lout.d_el, lout.eta, lout.b0, lout.a_az, lout.a_el,
                     lout.att, L_nom, (int)lout.sft_active, lout.a_R_tau,
-                    lout.el_term_full);
+                    lout.el_term_full,
+                    // aL: the controller's along-LOS part of the elevation command
+                    // (LesoInput::el_along_los), recorded here because the debug array is
+                    // consumed by position (tools/airsim_diag/recorder.py)
+                    controller_->last_debug_.a_along);
             }
         }
     }
@@ -2226,10 +2251,11 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         if (controller_) controller_->reset_dynamic_state();
         // Ground launch? The bridge's debounced landed detector says ON_GROUND at the trigger:
         // the mission starts from the launcher, so the launch boost is armed below and the
-        // from-rest lateral settings apply - the observer's azimuth floors from this reset on,
+        // from-rest settings apply - the observer's azimuth floors from this reset on,
         // the controller's quarantine law from begin_ground_launch(). A mission triggered in
         // the air with controller.standing_start starts from rest too (a handover from an RC
-        // takeoff): the same lateral settings, no boost. Absent/stale state (sim harness,
+        // takeoff): the same from-rest settings and the standing start's climb bound, no boost.
+        // Absent/stale state (sim harness,
         // missing feed) leaves the mission an airborne one.
         bool ground_launch = false;
         bool verdict_taken = false;
@@ -2358,8 +2384,8 @@ void InterceptorNodeRelativeIMMUKF::mission_launch_callback(const std_msgs::msg:
         } else if (standing_start) {
             controller_->begin_standing_start();
             RCLCPP_INFO(this->get_logger(),
-                "Standing start (triggered in the air, controller.standing_start): from-rest lateral "
-                "laws, no launch boost");
+                "Standing start (triggered in the air, controller.standing_start): from-rest laws - the lateral "
+                "ones and the climb bound (controller.standing_start_climb_margin) - no launch boost");
         }
         transition_to_state(MissionState::INITIALIZING, "Mission launch command");
         publish_mission_state(true);

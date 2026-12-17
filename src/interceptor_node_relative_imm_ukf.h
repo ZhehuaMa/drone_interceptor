@@ -212,6 +212,7 @@ private:
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr leso_debug_pub_;
     std::string leso_debug_topic_;
     bool leso_vertical_pn_ = true;    // elevation PN as the vertical law
+    bool leso_el_along_los_ = false;  // ... with its along-LOS part added (LesoInput.el_along_los)
     double leso_aim_drop_ = 0.0;       // m, aim below the visual centre
     leso::LesoOutput leso_dbg_;        // last LESO step output (diagnostics)
     double leso_raw_az_ = 0.0;        // raw pixel+pose LOS of the last bbox (pre-estimator)

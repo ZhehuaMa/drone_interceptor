@@ -99,34 +99,68 @@ int main()
     // roll-rate response to a measured bearing rate (los_rate) at 50 deg of bank must
     // nearly vanish (taper zero past a_lat_bank_end_=45 deg), while a level body keeps
     // the full lateral response; 25 deg of bank keeps a reduced response.
+    // The 20..45 window checked first is the header's (and the frozen harness profile's);
+    // the vehicle profile flies 45/60 since 2026-12-17 (checked below): full authority to
+    // 45 deg of bank, the taper's zero kept at the 60 deg the real loop ran away past.
+    for (double start_deg : {20.0, 45.0})
     {
+        const double end_deg = (start_deg == 20.0) ? 45.0 : 60.0;
         const Eigen::Vector3d rel(30.0, 0.0, -5.0);
         const double el = std::atan2(-5.0, 30.0);
         const double bearing_rate = 0.3;  // rad/s measured LOS rate -> lateral PN demand
+        auto taper = [&](double bank_deg) {
+            const double s0 = std::sin(start_deg * M_PI / 180.0), s1 = std::sin(end_deg * M_PI / 180.0);
+            const double key = std::sin(bank_deg * M_PI / 180.0);      // level body: |R(2,1)| = sin(roll)
+            return std::max(0.0, std::min(1.0, (s1 - key) / (s1 - s0)));
+        };
         auto lateral_response = [&](const Eigen::Matrix3d &rotation) {
             auto quiet = controller();
+            quiet.set_lateral_bank_attenuation(start_deg, end_deg);
             const auto cmd_quiet = quiet.compute_control(
                 rotation, 0.0, 0.0, rel, Eigen::Vector3d::Zero(), el, 0.0, 0.0, 35.0,
                 0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), el);
             auto tracking = controller();
+            tracking.set_lateral_bank_attenuation(start_deg, end_deg);
             const auto cmd_track = tracking.compute_control(
                 rotation, 0.0, 0.0, rel, Eigen::Vector3d::Zero(), el, 0.0, 0.0, 35.0,
                 0.0, 0.0, bearing_rate, Eigen::Vector3d::Zero(), el);
             return std::abs(cmd_track[1] - cmd_quiet[1]);
         };
         const double level_response = lateral_response(Eigen::Matrix3d::Identity());
-        const double banked25_response = lateral_response(
-            Eigen::AngleAxisd(25.0 * M_PI / 180.0, Eigen::Vector3d::UnitX()).toRotationMatrix());
-        const double banked50_response = lateral_response(
-            Eigen::AngleAxisd(50.0 * M_PI / 180.0, Eigen::Vector3d::UnitX()).toRotationMatrix());
+        // the lateral demand is the taper times the level demand, and the roll-rate answer is
+        // monotone in it: check the taper at the angles that matter, then the response at two
+        auto at = [&](double bank_deg) {
+            return lateral_response(
+                Eigen::AngleAxisd(bank_deg * M_PI / 180.0, Eigen::Vector3d::UnitX()).toRotationMatrix());
+        };
         require(level_response > 0.2,
             "level body must answer a measured bearing rate with lateral (roll-rate) demand");
-        require(banked25_response < 0.9 * level_response,
-            "25 deg of bank must reduce the lateral response (taper window 20..45 deg)");
-        require(banked50_response < 0.1 * level_response + 1e-9,
-            "50 deg of bank must nearly eliminate the lateral response (taper ends at 45 deg)");
-        std::fprintf(stderr, "bank taper: level=%.4f bank25=%.4f bank50=%.4f\n",
-                     level_response, banked25_response, banked50_response);
+        if (start_deg == 20.0) {
+            const double banked25_response = at(25.0), banked50_response = at(50.0);
+            require(banked25_response < 0.9 * level_response,
+                    "25 deg of bank must reduce the lateral response (taper window 20..45 deg)");
+            require(banked50_response < 0.1 * level_response + 1e-9,
+                    "50 deg of bank must nearly eliminate the lateral response (taper ends at 45 deg)");
+            std::fprintf(stderr, "bank taper 20/45: level=%.4f bank25=%.4f bank50=%.4f\n",
+                         level_response, banked25_response, banked50_response);
+        } else {
+            // the vehicle profile's window (2026-12-17)
+            for (double bank_deg : {0.0, 20.0, 30.0, 40.0, 44.9})
+                require(std::abs(taper(bank_deg) - 1.0) < 1e-9, "45/60: full authority below 45 deg of bank");
+            require(std::abs(taper(50.0) - 0.629) < 0.002 && std::abs(taper(55.0) - 0.295) < 0.002,
+                    "45/60: 63 % at 50 deg, 29 % at 55 deg");
+            require(taper(60.0) == 0.0 && taper(70.0) == 0.0, "45/60: no lateral authority from 60 deg of bank");
+            // this engagement sits at the tilt cap, where the roll-rate answer already falls with
+            // the bank inside the window (0.85 at 10 deg, 0.55 at 30 deg for every window): what the
+            // window decides is where it vanishes - 45 deg for 20/45, 60 deg for 45/60
+            const double banked50_response = at(50.0), banked55_response = at(55.0), banked62_response = at(62.0);
+            require(banked50_response > 0.15 * level_response && banked55_response > 0.10 * level_response,
+                    "45/60: 50 and 55 deg of bank keep a lateral response (zero with the 20/45 window)");
+            require(banked62_response < 0.1 * level_response + 1e-9,
+                    "45/60: past 60 deg of bank the lateral response vanishes");
+            std::fprintf(stderr, "bank taper 45/60: level=%.4f bank50=%.4f bank55=%.4f bank62=%.4f\n",
+                         level_response, banked50_response, banked55_response, banked62_response);
+        }
     }
 
     // ---- no static nose-up cap ---------------------------------------------------------------
