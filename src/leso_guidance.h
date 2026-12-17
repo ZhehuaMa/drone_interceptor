@@ -1161,6 +1161,12 @@ struct LesoParams {
     // Scale-free APN bias: a_bias = (N/2)*kR*R_hat*(d_hat - 2*eta*lamdot),
     // R_hat = Vc_own/eta (survey 2026-11-20: 3.03m -> 0.05m vs 8 m/s^2 target;
     // kR MUST clamp <= 1 — kR=2 destabilizes). 0 disables.
+    // Not a clean target-acceleration feedforward (adversarial review, 2026-12-16): the
+    // observer's x3 lags the rising 2*eta*lamdot by ~20-25 %, so in the closing-dominated regime
+    // d_eff is a 0.2-0.3 fraction of it with either sign (a cut of the PN term), and with
+    // R_hat = v_pn/eta large (40-100 right after a launch's observer handover) the +-apn_a_max
+    // clamp sets the magnitude rather than the target. channelCmd serves both channels, so the
+    // bias enters the elevation command too. Keep 0 unless d_eff is made the target term first.
     double apn_kr = 0.5;
     double apn_a_max = 3.0;       // m/s^2 bias clamp
     double eta_atten_lo = 1.0;     // eta-keyed close attenuation window
@@ -1175,6 +1181,21 @@ struct LesoParams {
     // with them, 0.26-0.46 m (median 0.33, 4 flights) without.
     double ground_launch_att_floor_az = 1.0;    // azimuth authority floor in place of the ramp's 0.15 start
     double ground_launch_atten_floor_az = 0.7;  // azimuth eta-keyed close-attenuation floor (atten_floor otherwise)
+    // Azimuth zenith guard. The az command is the normal acceleration along e_az (horizontal,
+    // perpendicular to the LOS azimuth) already; the transverse velocity along e_az is
+    // R*cos(el)*lamdot_az, so the kinematic factor is ONE cos(el). The former fixed cos^2(el)
+    // added a second. Measured worth in the geometry it failed (hand-held launch, balloon orbit
+    // 10 m at 5 m/s, 50 m up, 2026-12-16: 20 of 20 flights passed 1-4 m beside, on the same side):
+    // the LOS elevation is 22-46 deg over the last second and 50-60 deg only in its last ~0.2 s,
+    // where 5*0.7*cos^2 is still >= 2 up to 41 deg - so the single cos is worth x1.1-1.4 over
+    // most of the last second and x1.6-2 only at the very end; the bulk of that fix came from
+    // the lateral turn-on authority (bank taper) and the closure speed, not from this factor.
+    // What cos^2 protected: the 1/cos(el) amplification of az measurement noise and of lamdot_az
+    // near the zenith (with one cos the command's noise gain equals the level-target case;
+    // lamdot_az is 1/cos larger than the arc rate, so the N schedule turns down earlier). true
+    // keeps the former guard; false applies the kinematic single factor (identical for a level
+    // target).
+    bool az_zenith_cos2 = true;
     double x2_deadband = 0.015;    // rad/s, deadband (HARNESS; AirSim yaml 0.03)
     double x2_ctrl_tau = 0.02;     // s, EMA on the CONTROL-side lam_dot (HARNESS
                                    // default — terminal agility; AirSim yaml 0.35:
@@ -1485,7 +1506,8 @@ public:
 
         out.a_az = channelCmd(x2_az_f_, az_.dHat(), eta, b0, vc_own,
                               &out.a_pn_az, &out.a_bias_az) * out.att;
-        out.a_az *= clamp(std::cos(el) * std::cos(el), 0.0, 1.0);  // zenith guard
+        out.a_az *= p_.az_zenith_cos2 ? clamp(std::cos(el) * std::cos(el), 0.0, 1.0)  // zenith guard
+                                      : clamp(std::cos(el), 0.0, 1.0);                // ... kinematic factor
         out.a_el = channelCmd(x2_el_f_, el_.dHat(), eta, b0, vc_own) * att_el;
         // ownship closing + filtered elevation for the controller's vertical law
         // (this assignment was lost in a later patch and the controller's

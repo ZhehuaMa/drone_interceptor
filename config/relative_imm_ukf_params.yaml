@@ -40,6 +40,30 @@ interceptor_node_relative_imm_ukf:
     #     (config/harness_params.yaml; the deployed hardening here once took
     #     its orbit_fast scenario from 5/5 to 0/3: doc/leso_dev_plan.md,
     #     P4 续 item 4).
+    # - 2026-12-17 (user decision: every test geometry flies ONE set of control values). A
+    # hand-held launch against a balloon orbiting at 10 m @ 5 m/s (0.5 rad/s, 50 m up, closing
+    # demand 40 m/s) hit in 0 of 20 AirSim flights with the values before that day. Eight values
+    # changed, leso.el_along_los, leso.az_zenith_cos2, leso.a_lat_max,
+    # leso.ground_launch_atten_floor_az, controller.a_lat_bank_start_deg,
+    # controller.a_lat_bank_end_deg, controller.turn_radius_cap_factor and
+    # controller.standing_start_climb_margin - the key's own comment says why each. Interleaved on
+    # that geometry, same simulator, at the orbit phase the mission script's own start-up timing
+    # gives (-13..+4 deg): the first set of that day (bank taper 30/60) 54 of 58; this profile 16
+    # of 16 (miss median 0.23 m), and 22 of 23 with a_lat_max at 22 instead (its one miss
+    # triggered on a phase the script reaches about once in a dozen). The hit rate depends on that
+    # phase: triggered 0.9 s later (+19..+29 deg) the same control values hit 4 of 9. On a harder
+    # orbit (10 m @ 6 m/s) nothing hits: 0 of 4 against 1 of 4 for the morning's set at the
+    # script's own phase (2 of the 4 were ended by the launch check, camera 35-47 deg off the
+    # balloon), 0 of 5 against 0 of 2 at the later phase - there the balloon turns inside the
+    # engagement and the craft reverses its bank too slowly. The other five test geometries on
+    # this profile, 2 flights each without parameters: 10 of 10, pre-strike miss 0.04-0.39 m
+    # against 0.07-0.38 m with the morning set, all returned. The hover handover: 3 of 3 on this
+    # profile plus a miss at 1.40 m in which the tracker re-initialised onto other objects 2.6 s
+    # after the trigger; with the climb bound at 2.5, 9 of 10 over the afternoon. SIMULATOR
+    # EVIDENCE ONLY: none of it has flown on the real machine, and the bank taper is the one to
+    # check first (see controller.a_lat_bank_start_deg). For a real hover handover
+    # controller.standing_start must be passed true - the simulator's mission script writes it,
+    # this profile has it false.
     leso:
       wo: 8.0                  # 1/s observer bandwidth. The bbox lands ~87 ms after exposure
                               # (p95 104 ms): wo*delay must stay below ~0.7-1. 15 was tuned in
@@ -53,8 +77,46 @@ interceptor_node_relative_imm_ukf:
       yaw_ff_gain: 0.0         # heading P-only on the boresight-relative bearing: the lamdot
       yaw_ff_tau: 0.05         #   feedforward wagged the nose under the noisy estimate
       yaw_ff_max: 0.5          # rad/s, cap on the yaw feedforward (gain 0: unused)
-      a_lat_max: 14.0          # m/s^2 per channel; 8 saturated through the whole terminal
-                              # whenever the LOS rate exceeded ~0.07 rad/s at 22 m/s closing
+      # m/s^2 per channel: the az and el commands, and the bound of the elevation command's
+      # along-LOS part. 8 saturated through the whole terminal whenever the LOS rate exceeded ~0.07
+      # rad/s at 22 m/s closing; 14 until 2026-12-17. It is a clamp, and NOT inert for the other
+      # test geometries: their brief az peaks reach 13-18 m/s^2 (acceptance 9-14, latch 5-13, fast
+      # 15, user 17-18, hand-held 16) and their elevation command sits at 18 in most flights - a
+      # larger clamp lets every one of those rise to clamp x cos(el). So it stayed at 18 when the
+      # afternoon widened the bank taper: there the lateral authority comes from the taper (a
+      # saturated command settles where clamp x taper = (a_z + g) x tan(bank): about 43-45 deg of
+      # bank with 18, 45-49 with 22), and interleaved on the 0.5 rad/s orbit at the script's own
+      # trigger phase 18 gave 12 of 12 against 22 of 23 for 22. The elevation command can reach
+      # a_lat_max x cos(el) (physics.a_z_limit still caps the vertical part).
+      a_lat_max: 18.0
+      az_zenith_cos2: false    # az channel's zenith guard: the kinematic single cos(el) (since
+                              # 2026-12-17). true = cos^2(el), the guard until then: one factor
+                              # more than the kinematics ask, worth x1.1-1.4 over most of the
+                              # last second of a 22-46 deg LOS elevation, x1.6-2 only at 50-60
+                              # deg. cos^2 also damped az measurement noise near the zenith (see
+                              # LesoParams::az_zenith_cos2): with a noisier real tracker, watch
+                              # the terminal for a weave.
+      el_along_los: true       # the elevation command's along-LOS part -a_el*sin(el) (bounded
+                              # by a_lat_max), since 2026-12-17: without it every AirSim pass
+                              # of a target 50 m up was 0.1-2.7 m low (20 of 20). With the
+                              # vertical part alone N_eff = N*cos^2(el)
+                              # in the vertical plane, under 2 past 51 deg of LOS elevation. Both
+                              # parts come from one rate-limited a_el (controller.a_z_slew). The
+                              # part is delivered only up to the camera field-of-regard bound: with
+                              # a_el 14 (18: about 3-4 deg higher) the nose-up brake is clipped
+                              # below 34/47/57 deg of LOS elevation for a_fwd -3/-6/-9 on the sim
+                              # camera (keep 13 deg), and below 45/57/66 deg on the real 51 deg
+                              # lens (keep 8.6 deg). Over the 43 AirSim flights of that day's first
+                              # set the real lens would have clipped none of the nose-up ticks in
+                              # 36 flights and 9-20 % of them in 7 (the sim camera clips in 4 of
+                              # those); while clipped the camera sits on its window bound with the
+                              # target `keep` below the boresight. A steeper terminal on the real
+                              # lens would need controller.gimbal_window_keep_frac / the window
+                              # changed as its own A/B. Check camera.fov_deg against the fitted
+                              # lens before flying this.
+                              # A backward part is withheld in the deep-pitch regime (sin_pitch
+                              # > 0.75, released below 0.70); the part's rate is bounded by the
+                              # attitude governor, not by controller.axial_jerk_max.
       # eta noise model of the legacy size-Kalman eta filter only (leso.eta_estimator "kalman";
       # its value is kept as eta_legacy for comparison): the default slope estimator
       # (leso.eta_estimator "slope") does not read these three.
@@ -75,7 +137,19 @@ interceptor_node_relative_imm_ukf:
       # late and fast; with both floors at these values it stops growing at t+2.4 s (4.3 m). AirSim 2026-12-03, latch-only boost, orbit 10 m at 3 m/s, all hits: pre-strike miss 0.02-0.31 m (median 0.12, 7 flights) with them, 0.26-0.46 m (median 0.33, 4 flights) without.
       # Both to 0.15 / 0.4 (and ground_launch_pn false) for the former law.
       ground_launch_att_floor_az: 1.0     # azimuth-channel authority floor in place of the ramp's 0.15 start
-      ground_launch_atten_floor_az: 0.7   # azimuth-channel eta-keyed close-attenuation floor (atten_floor otherwise)
+      ground_launch_atten_floor_az: 1.0   # azimuth-channel eta-keyed close-attenuation floor (atten_floor otherwise).
+                                          # 1.0 = no close attenuation in any from-rest mission, since
+                                          # 2026-12-17: with the eta-keyed attenuation at its 0.7 floor
+                                          # the az command lost 30 % of its clamp inside about 9 m
+                                          # (the attenuation starts at 10-25 m and reaches the floor
+                                          # at eta 1.6 1/s), and the terminal of a 0.5 rad/s orbit
+                                          # needs all of it there; 0.7 until then. Whether the
+                                          # afternoon's wider bank taper still needs this was not
+                                          # flown (it was kept). White lamdot noise differs by
+                                          # <= 3 % between the two floors (the real LesoStack, 60 Hz,
+                                          # 87 ms latency); a real tracker's roll-coupled azimuth
+                                          # jumps now enter the terminal az command unattenuated -
+                                          # watch the last 10 m for a weave.
       el_term_max: 3.0
       quarantine_s: 2.5        # s after the mission start: frames are accepted but the observer
                               # is held (launch pitch-over outliers)
@@ -268,13 +342,55 @@ interceptor_node_relative_imm_ukf:
       # false = the former law.
       ground_launch_pn: true
       # A mission triggered in the air FROM REST (RC takeoff, hover handover) gets the same
-      # from-rest lateral settings - this quarantine law and the observer's two floors
-      # (leso.ground_launch_*_az above) - without the launch boost: the craft is already flying,
-      # but a target crossing while it has yet to build speed is a ground launch's first seconds
-      # without its tray. Declared, not measured (the node carries no velocity before the
-      # trigger): leave it false wherever missions start in the air MOVING. A ground launch
-      # (landed state ON_GROUND at the trigger) takes precedence.
+      # from-rest settings - this quarantine law, the observer's two floors
+      # (leso.ground_launch_*_az above) and the standing start's climb bound
+      # (standing_start_climb_margin below) - without the launch boost: the craft is already
+      # flying, but a target crossing while it has yet to build speed is a ground launch's
+      # first seconds without its tray. Declared, not measured (the node carries no velocity
+      # before the trigger): leave it false wherever missions start in the air MOVING. A ground
+      # launch (landed state ON_GROUND at the trigger) takes precedence. The simulator's
+      # mission script passes it true for every hover handover; on the real machine a handover
+      # from a hover must be launched with controller.standing_start:=true, or it flies the
+      # airborne law with the 20 m/s climb from the first tick (neither the lateral settings
+      # nor the climb bound engage) - a configuration that has never been flown.
       standing_start: false
+      # ...and that standing start's climb while the observer is in its launch quarantine: at most
+      # this many times the collision course's climb rate (own horizontal speed along the sight
+      # line x height error / horizontal range), instead of physics.v_climb from the first tick.
+      # A hovering craft 46.7 m below its balloon, 92.6 m away (AirSim 2026-12-17, orbit 20 m at
+      # 5 m/s), climbed at the 20 m/s cap while it was still gathering horizontal speed and
+      # stood 21-31 m above the straight course 3 s after the trigger. With
+      # controller.turn_radius_cap_factor 0.8 that is 11 of 12 handovers hit; with 0.5 8 of 12
+      # (one 1.6 m below the balloon after crossing 7.5 m above it, two with the tracker lost in
+      # the attitude swings after the climb, one dismissed by the bridge 0.1 s after the
+      # trigger). SIMULATOR EVIDENCE ONLY - read this before a real hover handover:
+      # - What it changes is the first seconds. At 1.5, in one interleaved batch (before the
+      #   lateral values of this profile): 4 of 4 engaged handovers against 5 of 5 without, equal
+      #   miss (0.14-0.23 against 0.12-0.25 m; the fifth was dismissed at the trigger by a
+      #   tracker flap) - the craft climbed 7.8 against 17.8 m/s in its first 3 s, never above
+      #   the course against 22-31 m, banked 15 deg at most against 37, and arrived 0.5-1 s
+      #   earlier. The misses it was made for were 4 of 12 handovers at 0.5 against 1 of 12 at
+      #   0.8, and that batch did not reproduce them.
+      # - The margin's own interleaved A/B on this profile (AirSim 2026-12-17, 6 pairs, orbit
+      #   20 m at 5 m/s): 1.5 hit in 5 of 5 that flew (miss median 0.14, max 0.75 m; the sixth
+      #   did not take off where it should), 2.5 in 6 of 6 (median 0.12, max 0.23 m). At 2.5 the
+      #   craft runs 2-3 m below the straight course 5 s after the trigger and reaches the
+      #   balloon at 37-44 deg of LOS elevation 1 s before the pass; at 1.5 it is 6-10 m below
+      #   the course and arrives at 47-65 deg with the elevation command near its clamp, 0-11 cm
+      #   low; without the bound it is 16-36 m ABOVE the course at 5 s. The simulator's thrust
+      #   lag eats most of the margin: in the controller's point-mass check (no lag) 1.0 sits on
+      #   the course and 2.5 runs up to 15 m above it, so an airframe that tracks the climb
+      #   demand better than the simulator's will sit higher than these numbers - bench-check,
+      #   or fly 1.5 against 2.5, before the first real handover.
+      # - It starts by gathering speed nearly level, nose down about 25 deg, and the climb it
+      #   allows grows with that speed (2.5: 11 m/s of climb 3 s after the trigger): check the
+      #   ground clearance at the handover altitude, and trigger from a settled hover (a trigger
+      #   during the pilot's last climb chops the throttle for a quarter second).
+      # It binds the cascade's own demand (with controller.ground_launch_pn false it is off, as
+      # is the lateral law); the terminal arrival law and the field-of-view override still sit
+      # above it, and the latch lives as long as the launch state. A launch from a launcher is
+      # not affected. 0 = off.
+      standing_start_climb_margin: 2.5
       target_axial_feedforward_limit: 3.0  # m/s, optional IMU+UKF target-speed compensation;
                                            # reject estimates outside +/-limit instead of clipping.
                                            # 0 disables; common hover/orbit profile uses 3.
@@ -289,13 +405,43 @@ interceptor_node_relative_imm_ukf:
       # cannot self-extinguish without ownship translation.
       a_lat_tilt_start_deg: 65.0
       a_lat_tilt_end_deg: 85.0
-      # |bank|-keyed lateral-authority taper (2026-11-09): single-axis-gimbal roll-coupling
-      # guard. A lateral demand that deepens the bank is self-reinforcing (rolled image ->
-      # false azimuth err ~ j*sin(roll) -> PN banks further; ran away to -74 deg bank and a
-      # tumble on 2026-11-08 orbit-intercept runs). Full lateral authority below 20 deg of
-      # bank, zero above 45 deg — wings-level pursuit is unaffected, the loop cannot close.
-      a_lat_bank_start_deg: 20.0
-      a_lat_bank_end_deg: 45.0
+      # |bank|-keyed lateral-authority taper (2026-11-09): single-axis-gimbal roll-coupling guard. A
+      # lateral demand that deepens the bank is self-reinforcing (rolled image -> false azimuth err
+      # ~ j*sin(roll) -> PN banks further; ran away to -74 deg bank and a tumble on 2026-11-08
+      # orbit-intercept runs). 20/45 until 2026-12-17: full lateral authority below 20 deg of bank,
+      # zero above 45 - wings-level pursuit is unaffected, the loop cannot close. 30/60 for the
+      # morning of 2026-12-17. 45/60 since the afternoon of 2026-12-17. SIMULATOR EVIDENCE ONLY -
+      # read this before a real flight with it. Why: this taper set what the craft could turn with
+      # in the terminal of a 0.5 rad/s orbit. A saturated az command settles where clamp x
+      # taper(bank) = (a_z + g) x tan(bank): 25-35 deg of bank and about 8-10 m/s^2 with 20/45,
+      # 33-43 deg and 10-12 m/s^2 with 30/60. Every one of that morning's 58 flights whose lateral
+      # lag at 20 m was under 4.4 m/s hit (54), and every one at 4.5 m/s or more missed (3). With
+      # 45/60 the same command settles at 43-49 deg of bank and the craft realises 12-14 m/s^2. Lag
+      # at 20 m of 4.0-4.5 m/s: 4 of 4 hit (2 with a_lat_max 18, 2 with 22); 4.5-5.0 m/s: 3 of 3
+      # with 22, where the morning's set missed all three. Totals at the script's own trigger phase:
+      # 12 of 12 with a_lat_max 18 (this profile), 22 of 23 with 22, against 5 of 5 for the
+      # morning's set in the same batch (it saw no lag above 3.4 m/s). The bank reached 55 deg. What
+      # it cannot do: the one miss with 22 had a lag of 6.3 m/s and came in above the collision
+      # course, braking a 15 m/s climb with 1-6 m/s^2 of thrust from 35 m to 15 m, so 52-55 deg of
+      # bank bought 12-13 m/s^2; and when the balloon turns inside the engagement (this orbit
+      # triggered 0.9 s later, or a 10 m @ 6 m/s orbit) the craft reverses its bank too slowly and
+      # every set misses. Where it acts: only once the bank passes 45 deg. The five other test
+      # geometries bank 12-29 deg at most and are not touched by it; with 30/60 they banked 7-20
+      # deg. On the real machine the loop that ran away past ~60 deg of bank is NOT closed by the
+      # simulator's result, where the camera pose is truth: no real flight has banked past 45 deg
+      # under guidance (the 2026-12-11 launches rolled to 46-49 deg in their first seconds after the
+      # trigger, before the guidance had authority). The zero stays at 60 deg; between 45 and 60 deg
+      # this leaves 63 % authority at 50 deg and 29 % at 55 (43 % at 45; the taper reads
+      # cos(pitch)*sin(roll), so at 10-25 deg of pitch the same roll angle gets less), where 20/45
+      # left none (the bridge has derotated with the measured attitude since 2026-11-09, which
+      # removed half of the coupling; the real derotation's roll coupling is measured only to 21 deg
+      # of static bank). Nothing aborts on bank by itself. Before the first real flight with it,
+      # bench-check the derotated LOS azimuth against a known direction at 0/20/30/40/45/50/55 deg
+      # of bank, and abort a real flight whose bank passes 45 deg or whose roll rate oscillates
+      # (saturated [LESO] a=[..] flipping sign more than twice a second, bbox id "reanchored").
+      # 20/45 is the value validated on the real machine; 30/60 the first step towards this one.
+      a_lat_bank_start_deg: 45.0
+      a_lat_bank_end_deg: 60.0
       # Pitch-only gimbal MISSION window (bridge gimbal.pitch_mission_max): on the window's
       # lower bound the camera holds a direction only (90 - pitch_mission_max) above the body
       # nose (20 deg for the C20S profile). Nose-up - axial braking - is then limited so the
@@ -344,7 +490,23 @@ interceptor_node_relative_imm_ukf:
       #   terminal_tilt_range (30 m here; max_tilt_terminal 68°), else max_tilt (65°).
       # The terminal floor is applied only when a sufficiently large, stable target is currently
       # observed. It is shared by hover and orbit missions; no scenario label is consumed.
-      turn_radius_cap_factor: 0.8  # binding maneuverability cap (clamped [0.3,1.0] in the node; >1.0 warns+clamps). 1.0 = physics limit; <1 brakes sooner.
+      turn_radius_cap_factor: 0.5  # binding maneuverability cap (clamped [0.3,1.0] in the node; >1.0 warns+clamps). 1.0 = physics limit; <1 brakes sooner.
+                                  # 0.8 until 2026-12-17: it assumed 15.5 m/s^2 of sustained
+                                  # lateral acceleration, about twice what even the 20/45 bank
+                                  # taper sustained. 0.5 assumes 6.1: inside about 24 m it
+                                  # brings the speed demand down to the 12 m/s terminal floor
+                                  # (13.5 m/s at 30 m; where the floor's bbox and LOS-rate
+                                  # conditions hold), which the terminal of a 0.5 rad/s orbit
+                                  # needs (time to turn). It is global: the four tray
+                                  # geometries close 1-4 m/s more slowly from 45-60 m in and
+                                  # reach the target 0.8-1.5 s later, the hand-held one 0-0.4 s
+                                  # later, and the user geometry passes about 0.2 m lower
+                                  # (AirSim 2026-12-16/17; hit rates unchanged in five
+                                  # geometries). 0.8 instead (the afternoon's other candidate,
+                                  # with the taper at 45/60) passed 1.6 m/s faster at 20 m and
+                                  # missed 1 of 3 low. In a terminal climb the taper sustains
+                                  # more than 0.5 assumes, so it is the
+                                  # conservative side there.
       terminal_speed_floor: 12.0    # m/s, floor after both proximity caps; bounded by v_des; 0 disables
       # Pixel-unit gates (this one, dither_max_bbox) are not rescaled for this camera and target:
       # the 0.8 m target puts 0.78x as many pixels per metre on this camera as the 1.3 m

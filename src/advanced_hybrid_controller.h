@@ -107,6 +107,20 @@ struct LesoInput {
     // bias, which the velocity P-law cascade was not (needed climb 9-14 m/s vs
     // realised 4-9 m/s -> 0.73 m low pass in the first fixed-observer flight).
     bool   vertical_pn = false;
+    // The elevation command's along-LOS part (node parameter leso.el_along_los, 2026-12-16). The
+    // paragraph above says it is added along the LOS; until this flag no code did, so the normal
+    // acceleration realised in the vertical plane was a_el*cos^2(el) - 0.49 of the command at 46
+    // deg of LOS elevation, 0.28 at 57 deg - N_eff under 2 past 51 deg. A craft below a target 50
+    // m up then ran out of elevation authority in the last second and passed 1-4 m low (orbit
+    // 10 m at 5 m/s: 20 of 20 flights, 2026-12-16). When set, -a_el*sin(el) is added along the
+    // LOS's horizontal direction, bounded by a_el_max: pulling up onto the collision course from
+    // below also brakes the closure, so the climb has the time to close the height. Rate-limited
+    // at the vertical part's slew (a_z_slew_), ramping to 0 whenever the elevation law is dropped;
+    // delivered only up to the camera's field-of-regard bound (see compute_control, section B).
+    // The part moves at a_z_slew_*tan(lam_el) (17-35 m/s^3 over 40-60 deg): the axial jerk limit
+    // that bounds a_fwd does not bound it, and lam_el's own motion (the pass) is not rate-limited.
+    bool   el_along_los = false;
+    double a_el_max = 12.0;     // m/s^2, bound of that part (the observer's per-channel clamp)
     // The node runs the LESO backend: the legacy lateral law below then only runs while the
     // observer is still in its launch quarantine (leso.quarantine_s).
     bool   backend = false;
@@ -138,6 +152,15 @@ public:
     double last_az_t_ = -1.0;
     bool has_last_az_ = false;
     double a_z_slew_ = 8.0;   // m/s^3, rate limit on the vertical accel command
+    // The elevation command's rate-limit state (LesoInput::el_along_los): the limited scalar a_el
+    // the vertical and the along-LOS part are both built from, at a_z_slew_ / el_cos_; and the
+    // nose-down gate of the along-LOS part (see compute_control, section B).
+    double a_el_limited_ = 0.0;
+    double last_a_el_t_ = -1.0;
+    bool has_last_a_el_ = false;
+    double el_cos_ = 1.0;
+    double el_sin_last_ = 0.0;    // sin(lam_el) of the last tick the elevation law was valid
+    bool along_pitch_ok_ = true;
     double lateral_decay_floor_ = 0.4;  // Fix D: a_lat_mag floor at terminal_brake_range (close-range weave damp)
     double lat_decay_start_ = 25.0;     // Fix F: range at which the close-range lateral attenuation begins (m)
     double max_body_rate_ = 3.0;
@@ -269,11 +292,18 @@ public:
                                          // neither the accelerometer above its threshold, nor the craft at the fallback speed
     // This mission began from rest: on the launcher (latched by begin_ground_launch) or hovering
     // (latched by begin_standing_start); cleared with the other launch state. The from-rest
-    // guidance branches - today the legacy lateral law's form during the observer's launch
-    // quarantine - apply to it, and to nothing that starts in the air moving.
+    // guidance branches - the legacy lateral law's form during the observer's launch quarantine,
+    // and (a standing start only) the cascade's climb bound, standing_start_climb_margin_ - apply
+    // to it, and to nothing that starts in the air moving.
     bool   ground_launch_ = false;
     // ...and the switch for that branch (controller.ground_launch_pn). Off = the former law everywhere.
     bool   ground_launch_pn_ = true;
+    // ...a standing start among them (latched by begin_standing_start only): its climb is
+    // bounded by the horizontal closure the craft is realising, see compute_control section (B).
+    bool   standing_start_ = false;
+    // controller.standing_start_climb_margin: how many times the collision course's climb rate
+    // that bound allows (1 = exactly on the course; 0 = off, the cascade as before).
+    double standing_start_climb_margin_ = 2.5;
     // Field-of-regard limit for a pitch-only gimbal with a body-relative MISSION window
     // (bridge: gimbal.pitch_mission_max). On the window's lower bound the camera holds a
     // direction only gimbal_window_min_ above the body nose, so once the nose rises to within
@@ -298,6 +328,7 @@ public:
         double tilt_fwd = 0.0;      // rad, final attitude reference (after EMA and slew)
         double for_excess = 0.0;    // rad, measured target below the gimbal-window keep zone (0 = inside)
         double a_lat = 0.0;         // m/s^2, lateral command along e_perp_xy before the thrust-vector caps
+        double a_along = 0.0;       // m/s^2, the elevation command's along-LOS part (LesoInput.el_along_los)
         double a_z = 0.0;           // m/s^2, vertical command after the slew and the FOV override, before the boost
         double a_z_final = 0.0;     // m/s^2, the vertical command the thrust is built from (after the boost)
     };
@@ -388,6 +419,12 @@ public:
         last_a_z_ = 0.0;
         last_az_t_ = -1.0;
         has_last_az_ = false;
+        a_el_limited_ = 0.0;
+        last_a_el_t_ = -1.0;
+        has_last_a_el_ = false;
+        el_cos_ = 1.0;
+        el_sin_last_ = 0.0;
+        along_pitch_ok_ = true;
         prev_los_rate_ = 0.0;
         prev_lr_t_ = -1.0;
         has_prev_lr_ = false;
@@ -413,6 +450,7 @@ public:
         launch_axis_accel_hi_ = std::numeric_limits<double>::quiet_NaN();
         launch_released_ = false;
         ground_launch_ = false;
+        standing_start_ = false;
     }
     void set_a_z_slew(double v) { a_z_slew_ = (v > 0.0) ? v : 1e9; }  // <=0 disables the slew limit
     void set_launch_boost(double thrust_g, double exit_speed, double max_duration) {
@@ -452,22 +490,34 @@ public:
         launch_release_since_t_ = -1.0; launch_released_ = false; launch_axis_accel_ = std::numeric_limits<double>::quiet_NaN();
         launch_axis_accel_lo_ = std::numeric_limits<double>::quiet_NaN(); launch_axis_accel_hi_ = std::numeric_limits<double>::quiet_NaN();
         ground_launch_ = true;
+        standing_start_ = false;
     }
     // A standing start that is not a ground launch: the craft is airborne and at rest when the
     // mission triggers (a handover from an RC takeoff; the node's controller.standing_start).
     // Nothing of the boost - the craft is already flying, the guidance owns it from its first
     // tick - but the mission has a ground launch's first seconds: the target's lateral motion
-    // against a craft that has yet to build speed. Latches the from-rest lateral laws only
-    // (the quarantine law of the legacy path, controller.ground_launch_pn; the observer's
-    // azimuth floors come from the node passing the same verdict to LesoStack::reset).
+    // against a craft that has yet to build speed. Latches the from-rest laws: the lateral
+    // ones (the quarantine law of the legacy path, controller.ground_launch_pn; the observer's
+    // azimuth floors come from the node passing the same verdict to LesoStack::reset) and the
+    // climb bound that is the standing start's alone (standing_start_climb_margin_, 2026-12-17).
     void begin_standing_start() {
         launch_pending_ = false; launch_active_ = false; launch_att_captured_ = false; launch_stalled_ = false;
         launch_release_since_t_ = -1.0; launch_released_ = false;
         ground_launch_ = true;
+        standing_start_ = true;
     }
     // true once a ground launch has been started for this mission (cleared with the other launch state)
     bool ground_launch() const { return ground_launch_; }
+    // true for a standing start (begin_standing_start; cleared with the other launch state)
+    bool standing_start() const { return standing_start_; }
     void set_ground_launch_pn(bool on) { ground_launch_pn_ = on; }
+    // A standing start's climb bound (see compute_control section B): the collision course's climb
+    // rate times this margin. Finite and nonnegative; 0 switches the bound off.
+    void set_standing_start_climb_margin(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("standing-start climb margin must be finite and nonnegative");
+        standing_start_climb_margin_ = v;
+    }
     void set_lateral_decay_floor(double v) { lateral_decay_floor_ = clamp(v, 0.0, 1.0); }
     void set_lat_decay_start(double v) { lat_decay_start_ = std::max(v, terminal_brake_range_ + 1.0); }
     void set_g(double g_val) { g = g_val; }
@@ -903,6 +953,39 @@ public:
                 v_ratio_anchor, r_est.head<2>().norm(), dz_target);
             v_z_desired = clamp(v_z_desired, -closure_limit, closure_limit);
         }
+        // A standing start's climb is bounded by the horizontal closure it is REALISING - a
+        // from-rest law under the same switch as the lateral one (controller.ground_launch_pn),
+        // sized by controller.standing_start_climb_margin. The cascade above asks for the
+        // v_climb cap from its first tick whatever the craft's own speed is, and its closure
+        // limit stands on the DEMANDED speed while the observer is silent. A hovering craft
+        // 46.7 m below its balloon (AirSim 2026-12-17, orbit 20 m at 5 m/s, 92.6 m away) climbed
+        // at the 20 m/s cap while it was still gathering horizontal speed and stood 21-31 m
+        // above the straight collision course 3 s after the trigger - a climb that cannot be
+        // taken back in under 2 s (a level craft decelerates it by g at most). With the
+        // horizontal closure building slowly (controller.turn_radius_cap_factor 0.5) 8 of 12
+        // such handovers hit, against 11 of 12 with the factor at 0.8 (one 1.6 m below the
+        // balloon after crossing 7.5 m above it). The bound is margin x (own horizontal speed
+        // along the sight line) x |dz| / horizontal range, the collision course's own climb
+        // rate: level and gathering speed first, then climbing. In AirSim it does not lift the
+        // hit rate (4 of 4 engaged against 5 of 5 without, in one batch: the misses were a
+        // tracker flap and the swings after the climb) and the craft stays a few metres BELOW
+        // the course, arriving in a steep final climb - the profile's comment has the measured
+        // geometry. It binds the cascade's own demand; the terminal arrival law and the
+        // field-of-view override still sit above it, the latch lives as long as the launch
+        // state (a later dropout of the elevation law runs the cascade bounded: its closure
+        // limit on vc_own is then usually tighter), it is never applied without the craft's
+        // own velocity, and 0 leaves the cascade as it was. A launch from a launcher is not
+        // affected (standing_start_ is cleared there).
+        if (standing_start_ && ground_launch_pn_ && standing_start_climb_margin_ > 0.0 && dz_target != 0.0 &&
+            v_own_world.allFinite()) {
+            const double r_xy_start = r_est.head<2>().norm();
+            if (std::isfinite(r_xy_start) && r_xy_start > 1.0) {
+                const double v_xy_los = v_own_world.head<2>().dot(e_los_xy);
+                const double course_climb = std::max(v_xy_los, 0.0) * std::abs(dz_target) / r_xy_start;
+                const double bound = standing_start_climb_margin_ * course_climb;
+                v_z_desired = clamp(v_z_desired, -bound, bound);
+            }
+        }
         // Terminal arrival margin: the two laws above converge the climb gently ONTO the
         // simultaneous-arrival profile — the proportional term shrinks with the residual error
         // and the profile cap carries no margin for the vertical tracking lag (K_az, a_z_limit,
@@ -936,9 +1019,49 @@ public:
         // cascade above still runs so its state stays warm for the hand-back.
         const bool vertical_pn = leso.active && leso.vertical_pn &&
                                  std::isfinite(leso.a_el) && std::isfinite(leso.lam_el);
+        // The elevation command the vertical part and the along-LOS part are both built from
+        // (LesoInput::el_along_los). With the flag the SCALAR a_el is rate-limited ONCE, at
+        // a_z_slew_ / max(cos(lam_el), 0.5): up to 60 deg of LOS elevation the vertical part
+        // a_el*cos(lam_el) then changes exactly as fast as its own slew below allowed before the
+        // flag (above 60 deg it is slower: 13.7 m/s^3 at 70 deg, 6.9 at 80 deg), and the
+        // along-LOS part is derived from the same limited value, so the two halves of a_el cannot
+        // point different ways. The along-LOS part itself then moves at a_z_slew_*tan(lam_el)
+        // (17-35 m/s^3 over 40-60 deg): the axial jerk limit that bounds a_fwd does not bound it,
+        // the attitude governor does (2 rad/s, never exceeded in replay).
+        // The limit matters at the end of an engagement: a_el reverses by 10-25 m/s^2 within
+        // 0.2-0.3 s before and after the pass. While the elevation law is dropped (a rejected
+        // frame, vision stale) the command RAMPS TO 0 at the same rate - a single dropped frame
+        // moves it a_z_slew_ * 33 ms / cos(el) - so the along-LOS part does not step off while
+        // a_z is held by its slew over that tick (adversarial review, 2026-12-16).
+        double a_el_used = leso.a_el;
+        if (leso.el_along_los) {
+            if (vertical_pn) {
+                el_cos_ = std::max(std::cos(leso.lam_el), 0.5);
+                el_sin_last_ = std::sin(leso.lam_el);
+            }
+            const double a_el_target = vertical_pn ? leso.a_el : 0.0;
+            a_el_used = a_el_target;
+            if (has_last_a_el_ && t > last_a_el_t_) {
+                const double dt_el = t - last_a_el_t_;
+                if (dt_el > 0.0 && dt_el < 1.0) {
+                    const double rate = a_z_slew_ / el_cos_;
+                    a_el_used = clamp(a_el_target, a_el_limited_ - rate * dt_el,
+                                      a_el_limited_ + rate * dt_el);
+                }
+            }
+            a_el_limited_ = a_el_used;
+            last_a_el_t_ = t;
+            has_last_a_el_ = true;
+        } else {
+            a_el_limited_ = 0.0;
+            last_a_el_t_ = -1.0;
+            has_last_a_el_ = false;
+            el_cos_ = 1.0;
+            el_sin_last_ = 0.0;
+        }
         double a_z;
         if (vertical_pn) {
-            a_z = clamp(leso.a_el * std::cos(leso.lam_el), -a_z_limit_, a_z_limit_);
+            a_z = clamp(a_el_used * std::cos(leso.lam_el), -a_z_limit_, a_z_limit_);
         } else {
         const double a_z_raw = K_az_ * (v_z_desired - v_z);
         a_z = std::isfinite(a_z_raw) ? clamp(a_z_raw, -a_z_limit_, a_z_limit_)
@@ -969,6 +1092,46 @@ public:
 
         // ---- (B) Total horizontal acceleration (lateral + forward) ----------------------
         Eigen::Vector2d a_h_world = a_lat_world + a_fwd_world;
+        if (leso.el_along_los) {
+            // The elevation command's horizontal part, along the LOS (LesoInput::el_along_los):
+            // -a_el*sin(lam_el) from the same limited a_el the vertical part is built from, so the
+            // two realise a_el along e_el, bounded by LesoInput::a_el_max.
+            // Delivery is bounded by the camera's field-of-regard clamp below (tf >= gimbal_window_min
+            // - keep - los_el): a nose-up brake asks for a tilt the camera window may not allow.
+            // With a_el 14 it is clipped below 34 / 47 / 57 deg of LOS elevation on the sim camera
+            // (keep 13 deg) and below 45 / 57 / 66 deg on the real 51 deg lens (keep 8.6 deg) for
+            // a_fwd -3 / -6 / -9 m/s^2 (+2..+5 deg for a_el 18). While clipped the delivered brake is
+            // (a_z+g)*tan(gimbal_window_min - keep - los_el) in magnitude - 62-97 % of the request
+            // with a_fwd -5.9 - and the camera sits on its window bound with the target `keep`
+            // below the boresight.
+            // Nose-down gate (hysteresis 0.75 / 0.70 of sin_pitch, the same 0.75 the budget below
+            // engages at): in the deep-pitch regime the thrust-azimuth budget rotates a BACKWARD
+            // horizontal command to within its cone of the LOS azimuth, which would turn this brake
+            // into forward acceleration and leak ~2 m/s^2 into the lateral channel (the
+            // pre-existing clamp, a new trigger - review 2026-12-16). There a backward part is
+            // withheld (the flag-off law returns for it); forward parts are not rotated and pass.
+            // The transition is a step of at most a_el_max*|sin(lam_el)|. Reachability: sin_pitch is
+            // the forward-tilt measure, so the regime itself occurs in ordinary flight (up to 0.9
+            // during the mid-course acceleration of the 20 m @ 5 m/s geometry at the yaml's speed
+            // cap), but there the along-LOS part is a forward push (a_el < 0 after the climb
+            // overshoot), which passes; a backward part in that regime was not seen in 83 flights.
+            if (sin_pitch > 0.75) {
+                along_pitch_ok_ = false;
+            } else if (sin_pitch < 0.70) {
+                along_pitch_ok_ = true;
+            }
+            const double a_bound = std::abs(leso.a_el_max);
+            // (the live sin(lam_el) while the elevation law is valid, the last valid one while the
+            // command ramps out after it is dropped: lam_el may be non-finite then)
+            const double sin_el = vertical_pn ? std::sin(leso.lam_el) : el_sin_last_;
+            const double a_along_full = clamp(-a_el_used * sin_el, -a_bound, a_bound);
+            const double a_along = (a_along_full >= 0.0 || along_pitch_ok_) ? a_along_full : 0.0;
+            a_h_world += a_along * e_los_xy;
+            last_debug_.a_along = a_along;
+        } else {
+            along_pitch_ok_ = true;
+            last_debug_.a_along = 0.0;
+        }
 
         // ---- (C) Thrust-vector construction (quaternion / two-channel) -------------------
         // The desired attitude is built from the world-frame specific-force direction

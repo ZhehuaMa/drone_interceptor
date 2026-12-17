@@ -298,6 +298,42 @@ static void test_stack_end_to_end() {
     CHECK(st.initialized(), "stack initialized");
 }
 
+static void test_zenith_guard_factor() {
+    // az_zenith_cos2 (2026-12-16): two stacks fed the very same frames differ only in the guard.
+    // At 60 deg of LOS elevation the az command with the kinematic factor cos(el) must be the
+    // cos^2(el) one divided by cos(el) = 2x wherever the command is away from zero; at a level
+    // target the two are identical.
+    for (const double el : {60.0 * M_PI / 180.0, 0.0}) {
+        const double want = (el == 0.0) ? 1.0 : 1.0 / std::cos(el);
+        LesoParams p_square;
+        LesoParams p_single = p_square;
+        p_single.az_zenith_cos2 = false;
+        LesoStack square(p_square), single(p_single);
+        const double fx = 1057.0, W = 1.5, R0 = 40.0;
+        double t = 1.0, R = R0;
+        int compared = 0;
+        for (int k = 0; k < 3000 && R > 2.0; ++k) {          // 380 steps at 10 m/s: 40 m -> 2 m
+            const double tgt_az = 0.15 * std::sin(0.6 * (t - 1.0));
+            const double size = fx * W / R;
+            const double vc = 10.0;
+            square.visionUpdate(tgt_az, el, size, fx, t, t);
+            single.visionUpdate(tgt_az, el, size, fx, t, t);
+            const leso::LesoOutput a = square.step(t, 0.01, Eigen::Vector3d::Zero(), W, 20.0, vc);
+            const leso::LesoOutput b = single.step(t, 0.01, Eigen::Vector3d::Zero(), W, 20.0, vc);
+            if (k > 150 && a.valid && b.valid && std::abs(a.a_az) > 0.05) {
+                CHECK(std::abs(b.a_az - want * a.a_az) < 1e-9 * std::max(1.0, std::abs(a.a_az)),
+                      "az command with the single cos(el) factor is the cos^2 one / cos(el)");
+                ++compared;
+            }
+            // the elevation channel is not touched by the guard
+            CHECK(std::abs(a.a_el - b.a_el) < 1e-12, "a_el independent of az_zenith_cos2");
+            R -= 10.0 * 0.01;
+            t += 0.01;
+        }
+        CHECK(compared > 50, "zenith guard comparison had enough non-zero samples");
+    }
+}
+
 int main() {
     test_basis();
     test_decoupling_invariance();
@@ -308,6 +344,7 @@ int main() {
     test_delayed_measurement();
     test_dropout_and_gate();
     test_stack_end_to_end();
+    test_zenith_guard_factor();
     if (g_failures == 0) {
         std::printf("leso_guidance_test: ALL PASS\n");
         return 0;

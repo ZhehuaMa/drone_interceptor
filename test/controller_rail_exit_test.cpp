@@ -676,9 +676,31 @@ namespace
             require(standing.ground_launch(), "a standing start latches the from-rest gate");
             require(!standing.launch_armed(), "a standing start arms no boost");
             require(launched.launch_armed(), "reference: begin_ground_launch arms it");
+            // The from-rest climb bound (controller.standing_start_climb_margin, 2026-12-17) is the
+            // one from-rest law that reaches the vertical channel, so it is switched off for this
+            // identity: with no lateral demand a standing start's first tick is an airborne
+            // mission's, command for command - the boost is not behind it.
+            standing.set_standing_start_climb_margin(0.0);
             const std::vector<double> s0 = tick(standing, rest, 0);
-            require(s0 == a0, "with no lateral demand a standing start's first tick is an airborne mission's, "
-                              "command for command: the boost is not behind it");
+            require(s0 == a0, "climb bound off: with no lateral demand a standing start's first tick is an airborne "
+                              "mission's, command for command: the boost is not behind it");
+            // ...and on (the default 1.5): the same tick differs in the vertical command alone. A
+            // craft at rest 44 m below its target is held level - no climb until it has horizontal
+            // closure to climb with (test/controller_standing_start_climb_test.cpp) - where the
+            // airborne mission asks for the v_climb cap.
+            AdvancedHybridController bounded = flight_controller();
+            bounded.set_launch_boost(4.0, 5.0, 2.0);
+            bounded.begin_standing_start();
+            const std::vector<double> b0 = tick(bounded, rest, 0);
+            require(airborne.last_debug_.a_z > 0.0 && bounded.last_debug_.a_z == 0.0,
+                    "climb bound on: the airborne mission demands the climb, the standing start holds its altitude");
+            // The thrust follows (smaller: no climb to support) and with it the attitude reference
+            // (the same horizontal acceleration over a different thrust); the axial and lateral
+            // demands of the tick are the airborne mission's.
+            require(b0.size() == a0.size() && b0[0] < a0[0], "climb bound on: the thrust is the hover's, not the climb's");
+            require(bounded.last_debug_.a_fwd == airborne.last_debug_.a_fwd &&
+                        bounded.last_debug_.a_lat == airborne.last_debug_.a_lat,
+                    "climb bound on: the axial and lateral demands of the tick are the airborne mission's");
             require(!standing.launch_armed() && !standing.launch_released() && !standing.launch_stalled(),
                     "the first tick starts no boost and leaves no launch verdict");
             // ...and none starts later: over the whole 4 s engagement, with the quarantine law

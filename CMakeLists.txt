@@ -105,6 +105,16 @@ if(BUILD_TESTING)
     target_link_libraries(controller_leso_el_term_test m)
     add_test(NAME controller_leso_el_term_test COMMAND controller_leso_el_term_test)
 
+    # The elevation command's along-LOS part (LesoInput::el_along_los, leso.el_along_los).
+    add_executable(controller_leso_along_los_test test/controller_leso_along_los_test.cpp)
+    target_link_libraries(controller_leso_along_los_test m)
+    add_test(NAME controller_leso_along_los_test COMMAND controller_leso_along_los_test)
+
+    # A standing start's climb bound (AdvancedHybridController::set_standing_start_climb_margin).
+    add_executable(controller_standing_start_climb_test test/controller_standing_start_climb_test.cpp)
+    target_link_libraries(controller_standing_start_climb_test m)
+    add_test(NAME controller_standing_start_climb_test COMMAND controller_standing_start_climb_test)
+
     # Pins an airborne engagement, the boost without an accelerometer reading and the observer stack
     # bit-for-bit against a table recorded before the held-only boost refactor, and the ground-launch-only
     # guidance branches (test/rail_exit_golden.h).
