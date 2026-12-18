@@ -293,7 +293,8 @@ public:
     // This mission began from rest: on the launcher (latched by begin_ground_launch) or hovering
     // (latched by begin_standing_start); cleared with the other launch state. The from-rest
     // guidance branches - the legacy lateral law's form during the observer's launch quarantine,
-    // and (a standing start only) the cascade's climb bound, standing_start_climb_margin_ - apply
+    // and the cascade's climb bound - the standing start's, standing_start_climb_margin_, and a
+    // launcher or hand launch's, launch_climb_margin_ - apply
     // to it, and to nothing that starts in the air moving.
     bool   ground_launch_ = false;
     // ...and the switch for that branch (controller.ground_launch_pn). Off = the former law everywhere.
@@ -304,6 +305,56 @@ public:
     // controller.standing_start_climb_margin: how many times the collision course's climb rate
     // that bound allows (1 = exactly on the course; 0 = off, the cascade as before).
     double standing_start_climb_margin_ = 2.5;
+    // launch.climb_margin (2026-12-18): the same bound for a mission that began on a
+    // launcher or in a hand (a ground launch that is not a standing start), under the same
+    // switch as the lateral law (controller.ground_launch_pn): while the observer is in its
+    // launch quarantine the cascade asks for physics.v_climb from its first tick, whatever the
+    // craft's own speed, and its closure limit stands on the DEMANDED speed. A hand-held launch
+    // (AirSim 2026-12-17, balloon 45 deg up 70 m away) climbed at 17-18 m/s while it was
+    // gathering 10 m/s of horizontal speed, twice to three times its collision course's climb
+    // rate, and had to brake from the quarantine's second second: 0.2-5 m/s^2 of thrust for
+    // 1.4 s across the observer's take-over, with a lateral command of 4-12 m/s^2 of which the
+    // craft realised a third to a half. The bound is margin x (own horizontal speed along the
+    // sight line) x |dz| / horizontal range, the course's own climb rate, so the climb follows
+    // the speed the craft is realising: 1 = on the course. 0 = off (the cascade as before).
+    double launch_climb_margin_ = 0.0;
+    // launch.climb_accel (2026-12-18): the vertical acceleration's clamp while that
+    // bound is in force (m/s^2; 0 = physics.a_z_limit). The bound is a rate the climb may not
+    // exceed, and the cascade runs for it at the full clamp: in the first replay of the bound
+    // (AirSim 2026-12-17 recording) the craft reached the bound at 25 m/s^2 of climb
+    // acceleration, the vertical command's own slew (20 m/s^3) then needed 1.2 s to take that
+    // back, and the climb overshot the bound by 70 % - the braking the bound was made to avoid.
+    double launch_climb_accel_ = 0.0;
+    // launch.lateral_rate_max (2026-12-18): slew cap on the LATERAL tilt reference
+    // while the observer is in its launch quarantine (rad/s; 0 = the common governor alone).
+    // The camera sits near the thrust axis, so a roll swings its azimuth about degree for
+    // degree while the target is high, and the tracker's box lags that image motion: the
+    // lagging bearing rate feeds the quarantine law, which rolls harder (AirSim 2026-12-17,
+    // hand-held launches: roll rates of +-100 deg/s, the balloon 30-50 deg off the boresight,
+    // against +-12 deg/s and under 3 deg on the slow orbit). Bounding the lateral reference's
+    // rate bounds the camera's.
+    double launch_lateral_rate_max_ = 0.0;
+    // launch.yaw_rate_max (2026-12-18): the heading channel's rate budget while the
+    // observer is in its launch quarantine (rad/s, on the body's yaw axis as max_yaw_rate is; 0 =
+    // max_yaw_rate, and no roll compensation). With it on, the heading channel also turns
+    // against the camera azimuth rate the tilt channel's own rotation imparts (the camera axis is
+    // known from the gimbal pose): the thrust axis may then roll at the lateral cap without
+    // dragging the balloon off the boresight. In the hand-held launches of AirSim 2026-12-17
+    // (max_yaw_rate 0.15) the heading ran at its limit from the first second and the balloon
+    // still left the image when the craft rolled faster than about 12 deg/s.
+    double launch_yaw_rate_max_ = 0.0;
+    // launch.los_rate_tau (2026-12-18): an EMA of that time constant on the measured
+    // LOS rate that feeds the quarantine law (s; 0 = none). The course's bearing rate changes
+    // over seconds; what the tracker's lagging box adds under the pitch-over's image motion
+    // changes over tenths (0.3-2 rad/s swings in the hand-held launches of AirSim 2026-12-17).
+    double launch_los_rate_tau_ = 0.0;
+    double launch_lr_ema_ = 0.0;        // that EMA's state
+    double last_launch_lr_t_ = -1.0;
+    bool   has_last_launch_lr_ = false;
+    bool   was_launch_rate_filtered_ = false;   // the last tick ran inside that window
+    // the boost ended with the lateral cap on: the lateral reference continues from the attitude
+    // the craft is in at that moment (one tick)
+    bool   lateral_ref_from_launch_ = false;
     // Field-of-regard limit for a pitch-only gimbal with a body-relative MISSION window
     // (bridge: gimbal.pitch_mission_max). On the window's lower bound the camera holds a
     // direction only gimbal_window_min_ above the body nose, so once the nose rises to within
@@ -326,7 +377,9 @@ public:
         double v_des_eff = 0.0;     // m/s, speed demand after every cap
         double tilt_fwd_raw = 0.0;  // rad, forward tilt before the FOV / window clamps
         double tilt_fwd = 0.0;      // rad, final attitude reference (after EMA and slew)
+        double tilt_left = 0.0;     // rad, the lateral tilt reference after the same (toward the boresight's left)
         double for_excess = 0.0;    // rad, measured target below the gimbal-window keep zone (0 = inside)
+        double launch_lr = 0.0;     // rad/s, the quarantine law's LOS rate after launch.los_rate_tau
         double a_lat = 0.0;         // m/s^2, lateral command along e_perp_xy before the thrust-vector caps
         double a_along = 0.0;       // m/s^2, the elevation command's along-LOS part (LesoInput.el_along_los)
         double a_z = 0.0;           // m/s^2, vertical command after the slew and the FOV override, before the boost
@@ -451,6 +504,11 @@ public:
         launch_released_ = false;
         ground_launch_ = false;
         standing_start_ = false;
+        lateral_ref_from_launch_ = false;
+        launch_lr_ema_ = 0.0;
+        last_launch_lr_t_ = -1.0;
+        has_last_launch_lr_ = false;
+        was_launch_rate_filtered_ = false;
     }
     void set_a_z_slew(double v) { a_z_slew_ = (v > 0.0) ? v : 1e9; }  // <=0 disables the slew limit
     void set_launch_boost(double thrust_g, double exit_speed, double max_duration) {
@@ -517,6 +575,36 @@ public:
         if (!std::isfinite(v) || v < 0.0)
             throw std::invalid_argument("standing-start climb margin must be finite and nonnegative");
         standing_start_climb_margin_ = v;
+    }
+    // A ground launch's climb bound (see launch_climb_margin_): finite and nonnegative; 0 off.
+    void set_launch_climb_margin(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("launch climb margin must be finite and nonnegative");
+        launch_climb_margin_ = v;
+    }
+    // The lateral tilt reference's slew cap in the launch quarantine (rad/s); 0 = the common governor alone.
+    void set_launch_lateral_rate_max(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("launch lateral rate must be finite and nonnegative");
+        launch_lateral_rate_max_ = v;
+    }
+    // The vertical acceleration's clamp while the launch climb bound is in force (m/s^2); 0 = a_z_limit.
+    void set_launch_climb_accel(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("launch climb acceleration must be finite and nonnegative");
+        launch_climb_accel_ = v;
+    }
+    // The EMA time constant on the quarantine law's LOS rate (s); 0 = none.
+    void set_launch_los_rate_tau(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("launch LOS rate time constant must be finite and nonnegative");
+        launch_los_rate_tau_ = v;
+    }
+    // The heading channel's rate budget in the launch quarantine (rad/s); 0 = max_yaw_rate alone.
+    void set_launch_yaw_rate_max(double v) {
+        if (!std::isfinite(v) || v < 0.0)
+            throw std::invalid_argument("launch yaw rate must be finite and nonnegative");
+        launch_yaw_rate_max_ = v;
     }
     void set_lateral_decay_floor(double v) { lateral_decay_floor_ = clamp(v, 0.0, 1.0); }
     void set_lat_decay_start(double v) { lat_decay_start_ = std::max(v, terminal_brake_range_ + 1.0); }
@@ -710,6 +798,16 @@ public:
         if (e_los_xy.norm() < 1e-3) e_los_xy << 1.0, 0.0;
         e_los_xy.normalize();
         Eigen::Vector2d e_perp_xy(-e_los_xy(1), e_los_xy(0));  // 90 deg CCW = +e_az
+        // A mission that began from rest (launcher, hand, hover), with the from-rest lateral law
+        // switched on; while the observer is still in its launch quarantine it is also the
+        // window of the launch's three pointing settings: the quarantine law's form is the same,
+        // the lateral tilt reference's slew (launch.lateral_rate_max) and the heading
+        // channel's budget and roll compensation (launch.yaw_rate_max).
+        const bool from_rest_pn = ground_launch_ && ground_launch_pn_ && leso.backend &&
+                                  v_own_world.allFinite() && e_los_xy.allFinite();
+        // ...and a ground launch's own (a standing start keeps its former launch: its hover
+        // handover has flown on it and is not touched by the launch's settings).
+        const bool launch_quarantine = from_rest_pn && !leso.active && !standing_start_;
         Eigen::Vector2d a_lat_world = Eigen::Vector2d::Zero();
         if (leso.active) {
             // LESO backend: the lateral law is the (already-guarded, signed)
@@ -724,6 +822,29 @@ public:
         } else {
         // LOS rate from the measured bearing ONLY (clean, no 1/r blowup, no v_est noise).
         double lambda_dot = los_rate;
+        // In a ground launch's quarantine the measured rate may be low-passed first
+        // (launch.los_rate_tau), on that window alone: afterwards the observer's
+        // azimuth channel runs on its own estimate. The whole legacy law reads the filtered
+        // rate there - the geometric APN below, not only the PN term. Should the law run unfiltered
+        // after a filtered tick (its setting gone, a non-finite rate), the APN's derivative restarts.
+        const bool launch_rate_filtered = launch_quarantine && launch_los_rate_tau_ > 1e-6 &&
+                                          std::isfinite(los_rate);
+        if (launch_rate_filtered) {
+            if (has_last_launch_lr_ && t > last_launch_lr_t_ && (t - last_launch_lr_t_) < 1.0) {
+                const double a_lr = clamp((t - last_launch_lr_t_) / launch_los_rate_tau_, 0.0, 1.0);
+                launch_lr_ema_ += a_lr * (los_rate - launch_lr_ema_);
+            } else {
+                launch_lr_ema_ = los_rate;     // the first tick, or after a gap: no step
+            }
+            lambda_dot = launch_lr_ema_;
+        }
+        const double rate_for_law = lambda_dot;
+        if (was_launch_rate_filtered_ && !launch_rate_filtered)
+            has_prev_lr_ = false;
+        was_launch_rate_filtered_ = launch_rate_filtered;
+        has_last_launch_lr_ = true;
+        last_launch_lr_t_ = t;
+        last_debug_.launch_lr = launch_lr_ema_;
         // Deadband: a steady bearing (<0.02 rad/s) yields ZERO lateral lead. Stops residual bearing
         // noise around zero from sign-flipping a_lat.
         if (std::abs(lambda_dot) < 0.02) {
@@ -747,8 +868,7 @@ public:
         // The same law runs for a standing start off a hover (controller.standing_start, 2026-12-07):
         // a target crossing at full speed while the craft is still building speed is that ground
         // launch's first seconds without its tray.
-        const bool launch_pn = ground_launch_ && ground_launch_pn_ && leso.backend &&
-                               v_own_world.allFinite() && e_los_xy.allFinite();
+        const bool launch_pn = from_rest_pn;
         const double vc_h = launch_pn ? std::max(0.0, v_own_world.head<2>().dot(e_los_xy)) : 0.0;
         double N_eff = N;
         if (r_norm > 15.0) {
@@ -793,7 +913,7 @@ public:
         if (has_prev_lr_ && t > prev_lr_t_) {
             const double dt_lr = t - prev_lr_t_;
             if (dt_lr > 1e-3 && dt_lr < 1.0) {
-                const double ydot_raw = (los_rate - prev_los_rate_) / dt_lr;
+                const double ydot_raw = (rate_for_law - prev_los_rate_) / dt_lr;
                 const double a_ydot = clamp(dt_lr / ydot_tc_, 0.0, 1.0);
                 ydot_ema_ += a_ydot * (ydot_raw - ydot_ema_);
                 const double a_ao = clamp(dt_lr / ydot_tc_, 0.0, 1.0);
@@ -802,10 +922,10 @@ public:
                 last_los_dt_ = dt_lr;
             }
         }
-        prev_los_rate_ = los_rate;
+        prev_los_rate_ = rate_for_law;
         prev_lr_t_ = t;
         has_prev_lr_ = true;
-        const double a_t_perp_geom = r_norm * ydot_ema_ + 2.0 * los_rate * v_fwd_body + aown_perp_ema_;
+        const double a_t_perp_geom = r_norm * ydot_ema_ + 2.0 * rate_for_law * v_fwd_body + aown_perp_ema_;
         {
             const double a_atp = clamp(last_los_dt_ / atp_tc_, 0.0, 1.0);
             atp_ema_ += a_atp * (a_t_perp_geom - atp_ema_);
@@ -986,6 +1106,34 @@ public:
                 v_z_desired = clamp(v_z_desired, -bound, bound);
             }
         }
+        // A ground launch's climb (launch.climb_margin): the standing start's bound,
+        // for a craft that leaves a launcher or a hand. Latched like the standing start's - it
+        // lasts as long as the launch state, so a later dropout of the elevation law runs the
+        // cascade bounded too - and read by the cascade only while the observer is held or
+        // dropped (with vertical PN on, the cascade is not flown). For a craft that leaves a launcher or
+        // a hand - the cascade above asks for the v_climb cap from its first tick whatever the
+        // craft's own speed, and its closure limit stands on the DEMANDED speed. A hand-held
+        // launch (AirSim 2026-12-17, balloon 45 deg up 70 m away) climbed at 17-18 m/s on
+        // 10 m/s of horizontal speed, twice to three times its collision course's climb rate, and
+        // had to brake from the quarantine's second second: 0.2-5 m/s^2 of thrust for 1.4 s
+        // across the observer's take-over, with a lateral command of 4-12 m/s^2 of which the
+        // craft realised a third to a half. With the bound the climb follows the horizontal
+        // speed the craft is realising: level and gathering speed first, then climbing, and the
+        // elevation law takes over from a trajectory it has nothing to undo. Same terms as the
+        // standing start's (which keeps its own margin), same place in the stack (the terminal
+        // arrival law and the field-of-view override still sit above it), 0 leaves the cascade
+        // as it was. The acceleration cap rides on the same latch.
+        const bool launch_climb_bound = !standing_start_ && ground_launch_ && ground_launch_pn_ &&
+                                         launch_climb_margin_ > 0.0;
+        if (launch_climb_bound && dz_target != 0.0 && v_own_world.allFinite()) {
+            const double r_xy_launch = r_est.head<2>().norm();
+            if (std::isfinite(r_xy_launch) && r_xy_launch > 1.0) {
+                const double v_xy_los_l = v_own_world.head<2>().dot(e_los_xy);
+                const double course_climb_l = std::max(v_xy_los_l, 0.0) * std::abs(dz_target) / r_xy_launch;
+                const double bound_l = launch_climb_margin_ * course_climb_l;
+                v_z_desired = clamp(v_z_desired, -bound_l, bound_l);
+            }
+        }
         // Terminal arrival margin: the two laws above converge the climb gently ONTO the
         // simultaneous-arrival profile — the proportional term shrinks with the residual error
         // and the profile cap carries no margin for the vertical tracking lag (K_az, a_z_limit,
@@ -1066,6 +1214,10 @@ public:
         const double a_z_raw = K_az_ * (v_z_desired - v_z);
         a_z = std::isfinite(a_z_raw) ? clamp(a_z_raw, -a_z_limit_, a_z_limit_)
                                      : (has_last_az_ ? last_a_z_ : 0.0);
+        // ...and while a ground launch's climb bound is in force, at no more than
+        // launch.climb_accel: the craft approaches the bound instead of running into it
+        if (launch_climb_bound && launch_climb_accel_ > 0.0)
+            a_z = clamp(a_z, -launch_climb_accel_, launch_climb_accel_);
         // LESO elevation channel: enters as a BOUNDED additive vertical term,
         // ramped in inside the terminal band only (at co-altitude el->0 its
         // vertical part ->0; unblended mid-course use would double-count the
@@ -1335,6 +1487,9 @@ public:
             if (released || up_to_speed || timed_out) {
                 launch_active_ = false;
                 launch_released_ = released;
+                // with the launch's lateral cap on, the lateral reference continues from the
+                // attitude the craft is in (attitude reference section)
+                lateral_ref_from_launch_ = ground_launch_pn_ && launch_lateral_rate_max_ > 0.0;
                 // Not a stall either when the accelerometer was already above its threshold and only
                 // the debounce kept it from counting: the latch did open, right at the timeout.
                 const bool latch_open_seen = released || launch_release_since_t_ >= 0.0;
@@ -1387,6 +1542,32 @@ public:
             tilt_fwd = last_tilt_fwd_f_;
             tilt_left = last_tilt_left_f_;
         }
+        // The boost has just ended with the launch's lateral cap on: the lateral reference
+        // continues from the attitude the craft is in at that moment - the thrust axis as held,
+        // whatever the hand did to it meanwhile. The reference states followed the launch axis
+        // (a vector fixed in the world) in the camera's frame throughout the hold, so a swing of
+        // the launcher's heading during the boost leaves them short of the craft's own lateral
+        // tilt in the frame it has now, and the rate law was handed that difference at the
+        // release (AirSim 2026-12-17, hand-held launch: 0.4 s of roll at the release that started
+        // the quarantine's pointing loss). From the craft's own attitude the reference moves under
+        // the cap instead. The forward reference is left as it was: the launch's pitch-over keeps
+        // its head start. (The launch axis itself is not the start: it does not turn with the
+        // craft - adversarial review, 2026-12-18.)
+        if (lateral_ref_from_launch_) {
+            lateral_ref_from_launch_ = false;
+            const Eigen::Vector3d z_held = R_b2n.col(2);
+            const double z_held_h = z_held.head<2>().norm();
+            if (z_held.allFinite() && z_held_h > 1e-9) {
+                const double tilt_left_held = std::atan2(z_held_h, z_held(2)) *
+                                              z_held.head<2>().normalized().dot(left_h);
+                if (std::isfinite(tilt_left_held)) {
+                    tilt_left = tilt_left_held;           // a boost that ended on the mission's first tick has no EMA/slew step to carry it
+                    last_tilt_left_f_ = tilt_left_held;
+                    last_tilt_left_ = tilt_left_held;
+                }
+            }
+        }
+
         // ---- Attitude reference EMA low-pass ------------------------------------------------
         // Suppress camera-rate content / roll limit-cycle before the rate law. An EMA (vs the slew
         // governor below) is the right tool for a steady oscillation: it attenuates high-freq tilt
@@ -1415,7 +1596,15 @@ public:
             if (dt > 0.0 && dt < 1.0) {
                 const double max_dtilt = max_att_rate_ * dt;
                 tilt_fwd  = clamp(tilt_fwd,  last_tilt_fwd_  - max_dtilt, last_tilt_fwd_  + max_dtilt);
-                tilt_left = clamp(tilt_left, last_tilt_left_ - max_dtilt, last_tilt_left_ + max_dtilt);
+                // In the launch quarantine the LATERAL reference may be slower still
+                // (launch.lateral_rate_max): the camera sits near the thrust axis, so
+                // the lateral tilt's rate is the camera azimuth's, and the tracker's box lags
+                // that image motion into the quarantine law. The forward tilt keeps the common
+                // governor: the launch's pitch-over is not held back.
+                const double lateral_rate = (launch_quarantine && launch_lateral_rate_max_ > 0.0)
+                                                ? std::min(max_att_rate_, launch_lateral_rate_max_) : max_att_rate_;
+                const double max_dtilt_l = lateral_rate * dt;
+                tilt_left = clamp(tilt_left, last_tilt_left_ - max_dtilt_l, last_tilt_left_ + max_dtilt_l);
             }
         }
         last_tilt_fwd_  = tilt_fwd;
@@ -1424,6 +1613,7 @@ public:
         has_last_att_   = true;
 
         last_debug_.tilt_fwd = tilt_fwd;
+        last_debug_.tilt_left = tilt_left;
         const double tilt_mag = std::hypot(tilt_fwd, tilt_left);
         const Eigen::Vector2d s_az = (tilt_mag > 1e-9)
             ? ((tilt_fwd * fwd_h + tilt_left * left_h) / tilt_mag)
@@ -1444,6 +1634,7 @@ public:
         const Eigen::Vector3d cr = z_meas.cross(z_cmd);
         const double crn = cr.norm();
         Eigen::Vector3d omega_world = Eigen::Vector3d::Zero();
+        double yaw_roll_comp = 0.0;   // rad/s about the world vertical, against the tilt channel's swing of the camera
         if (launch_hold) {
             // Ground-launch boost with the attitude held: the rate command is the rotation from
             // the measured attitude back to the launch attitude, as a rotation vector in the
@@ -1475,7 +1666,63 @@ public:
             if (crn > 1e-9) {
                 omega_world = (K_att * std::atan2(crn, z_meas.dot(z_cmd))) * (cr / crn);
             }
-            omega_world(2) += K_yaw * los_az_err;
+            // In a ground launch's quarantine, with launch.yaw_rate_max on: the
+            // camera axis sits near the thrust axis, so the tilt channel's rotation swings the
+            // camera's azimuth as it rolls the craft (about a degree per degree of roll while the
+            // balloon is high), and the heading P-law alone trails that by its error. The swing
+            // is known from the commanded rotation and the camera axis c (world, from the gimbal
+            // pose). The camera is not fixed in the body: it sits on a pitch joint about the
+            // body's y axis, and that joint turns to hold the camera's world elevation while the
+            // body pitches (the bridge's MISSION loop; the simulator's plant holds the world
+            // orientation). So the camera's azimuth rate is that of a body-fixed axis,
+            // (w.z - (w.c) c.z) / |c_xy|^2, plus what the joint's own turn w_s adds through the
+            // joint axis's vertical component: az_dot = (w.z - (w.c) c.z + w_s y_b.z) /
+            // |c_xy|^2, w_s = -(w x c).z / (y_b x c).z being the joint rate that keeps the
+            // camera's elevation - regularised where the joint has little authority (the camera
+            // along the body's z: it cannot hold anything then, and the body-fixed form stands).
+            // For a body-fixed camera the pitch-over of a rolled body swings the azimuth one
+            // way; for the camera the gimbal actually holds it swings the other (adversarial
+            // review, 2026-12-18: the body-fixed form had the wrong sign in 13-23 % of the
+            // recorded hand-held launch ticks and over-predicted the rest by 4-25 %; this form
+            // fits the recorded camera azimuth rate with a correlation of 0.86-0.99). The
+            // heading channel turns against it, about the world vertical, where a rate moves
+            // the camera azimuth one for one at any attitude. Fading out from 19 deg off the
+            // zenith and off within 18 (cos^2(el) 0.1), where that direction turns fastest.
+            if (launch_quarantine && launch_yaw_rate_max_ > 0.0 && std::isfinite(boresight_el_meas) &&
+                omega_world.allFinite()) {
+                const double c_hor2 = std::cos(boresight_el_meas) * std::cos(boresight_el_meas);
+                // Near the zenith that direction turns fastest and the camera's azimuth is no
+                // longer a sound quantity: the compensation fades out over cos^2(el) 0.2 -> 0.1
+                // (about 65 -> 72 deg of camera elevation) instead of stepping off by the whole
+                // budget (adversarial review, 2026-12-18).
+                const double fade = clamp((c_hor2 - 0.1) / 0.1, 0.0, 1.0);
+                if (fade > 0.0) {              // cos^2(el) > 0.1 here: no division to guard
+                    const double c_hor = std::cos(boresight_el_meas);
+                    const Eigen::Vector3d c_w(std::cos(az_bore) * c_hor, std::sin(az_bore) * c_hor,
+                                              std::sin(boresight_el_meas));
+                    // the pitch joint's axis in the world, and how fast it moves the camera's
+                    // elevation: (y_b x c).z
+                    const Eigen::Vector3d y_b = R_b2n.col(1);
+                    const double authority = y_b.cross(c_w)(2);
+                    const double w_s = clamp(-omega_world.cross(c_w)(2) * authority / (authority * authority + 0.04),
+                                             -3.0 * max_body_rate_, 3.0 * max_body_rate_);
+                    yaw_roll_comp = -fade * (omega_world(2) - omega_world.dot(c_w) * c_w(2) + w_s * y_b(2)) / c_hor2;
+                }
+            }
+            // The heading channel keeps its own law and its own budget (max_yaw_rate, on the
+            // boresight-relative error); in a ground launch's quarantine the roll compensation is
+            // added on top within launch.yaw_rate_max. The launch's budget is the
+            // compensation's alone: an error - a bearing the tracker has just re-initialised on
+            // elsewhere - is still turned towards at the former rate (AirSim 2026-12-18, orbit
+            // 20 m at 10 m/s: with the whole budget behind the error law a re-initialised box 15
+            // deg off was chased at 36 deg/s, and the balloon was out of the image for good).
+            if (launch_quarantine && launch_yaw_rate_max_ > 0.0) {
+                const double err_rate = (max_yaw_rate_ > 0.0) ? clamp(K_yaw * los_az_err, -max_yaw_rate_, max_yaw_rate_)
+                                                              : K_yaw * los_az_err;
+                omega_world(2) += err_rate + clamp(yaw_roll_comp, -launch_yaw_rate_max_, launch_yaw_rate_max_);
+            } else {
+                omega_world(2) += K_yaw * los_az_err + yaw_roll_comp;
+            }
             if (leso.active) {
                 // Yaw-lock feedforward (doc 7.1's zero-lag FOV lock in world-rate
                 // form: the world-z rate that tracks the LOS azimuth plane IS x2_az
@@ -1499,7 +1746,9 @@ public:
 
         // max_yaw_rate_ limits LOS-heading sweeps during guidance; during a body-attitude hold
         // body-Z gets the same max_body_rate_ as roll and pitch.
-        const double yaw_lim = (max_yaw_rate_ > 0.0 && !launch_hold) ? std::min(max_body_rate_, max_yaw_rate_) : max_body_rate_;
+        double yaw_lim = (max_yaw_rate_ > 0.0 && !launch_hold) ? std::min(max_body_rate_, max_yaw_rate_) : max_body_rate_;
+        if (launch_quarantine && launch_yaw_rate_max_ > 0.0 && !launch_hold)
+            yaw_lim = std::min(max_body_rate_, launch_yaw_rate_max_ + yaw_lim);   // ...plus the compensation's
         return {throttle,
                 clamp(omega_body(0), -max_body_rate_, max_body_rate_),
                 clamp(omega_body(1), -max_body_rate_, max_body_rate_),

@@ -43,7 +43,8 @@ az_zenith_cos2 switch, the elevation command has no along-LOS part (leso.el_alon
 GuidanceConfig defaults are the harness's (a_lat_max 12, turn_radius_cap_factor 0.8, bank taper
 20/45). The vehicle's profile (config/relative_imm_ukf_params.yaml) flies other values for these
 since 2026-12-17; its switches are covered by the C++ tests (leso_guidance_test,
-controller_leso_along_los_test, controller_standing_start_climb_test), not by this mirror.
+controller_leso_along_los_test, controller_standing_start_climb_test,
+controller_launch_quarantine_test), not by this mirror.
 
 Units SI, angles rad. Timestamps seconds, strictly increasing.
 """
