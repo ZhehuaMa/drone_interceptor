@@ -377,17 +377,140 @@ class LesoParamsConsistencyTest(unittest.TestCase):
         self.assertIn("if (!std::isfinite(v) || v < 0.0)\n"
                       "            throw std::invalid_argument(\"standing-start climb margin must be finite and nonnegative\");",
                       controller, "the margin must be validated before it reaches the law")
-        self.assertEqual(node.count('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f"'), 1)
-        record = node.split('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f",', 1)[1].split(");", 1)[0]
-        self.assertEqual(re.findall(r'get_parameter\("([^"]+)"\)', record)[-4:],
+        self.assertEqual(node.count('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f"'), 1)
+        record = node.split('"cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f",', 1)[1].split(");", 1)[0]
+        self.assertEqual(re.findall(r'get_parameter\("([^"]+)"\)', record)[-9:],
                          ["controller.turn_radius_cap_factor", "controller.a_lat_bank_start_deg",
-                          "controller.a_lat_bank_end_deg", "controller.standing_start_climb_margin"],
-                         "the record must end with those four parameters, in the format's order")
+                          "controller.a_lat_bank_end_deg", "controller.standing_start_climb_margin",
+                          "launch.climb_margin", "launch.climb_accel",
+                          "launch.lateral_rate_max", "launch.los_rate_tau",
+                          "launch.yaw_rate_max"],
+                         "the record must end with those nine parameters, in the format's order")
         # the bound itself is a standing start's, never a ground launch's or an airborne mission's
         self.assertRegex(controller, r"if \(standing_start_ && ground_launch_pn_ && standing_start_climb_margin_ > 0\.0 && dz_target != 0\.0 &&")
         self.assertEqual(controller.count("standing_start_ = true;"), 1, "only begin_standing_start latches it")
         self.assertEqual(len(re.findall(r"^\s+standing_start_ = false;", controller, re.M)), 2,
                          "cleared with the launch state, and by a ground launch")
+
+    # A ground launch's five settings for the observer's launch quarantine (2026-12-18): parameters of
+    # the launch block - launch.<key> - named after the controller members without their "launch_"
+    # prefix. They moved there from controller.* on 2026-12-18 (the user's request: they are the
+    # launch's), and the old names must not survive anywhere: a yaml key the node does not declare
+    # is silently ignored, and so is a --param override of it.
+    LAUNCH_QUARANTINE = ("climb_margin", "climb_accel", "lateral_rate_max", "los_rate_tau", "yaw_rate_max")
+    LAUNCH_BOOST = ("enable", "thrust_g", "release_accel", "release_debounce", "exit_speed", "max_duration")
+
+    def test_launch_quarantine_settings(self):
+        """launch.climb_margin / climb_accel / lateral_rate_max / los_rate_tau / yaw_rate_max
+        (2026-12-18): a ground launch's climb bound and its acceleration cap, the lateral
+        reference's slew cap, the quarantine law's LOS-rate EMA and the heading's
+        roll-compensation budget for the observer's launch quarantine. Controller members, not
+        LesoParams ones, reached by parameters of the launch block: the declared defaults are
+        pinned against the controller's own (0 = the law as before, which is what a profile that
+        omits them must get - the frozen harness profile's and the bench profile's case), with
+        their forwarding, their validation and their place (the launch block, after the boost's
+        keys; declared there too), and with the node's refusal of the former names. Their record in
+        [LESO-CFG] is test_standing_start_climb_margin's."""
+        decl = declared()
+        node = NODE_CPP.read_text()
+        controller = (ROOT / "src" / "advanced_hybrid_controller.h").read_text()
+        for name, member, setter, message in (
+                ("launch.climb_margin", "launch_climb_margin_", "set_launch_climb_margin", "launch climb margin"),
+                ("launch.climb_accel", "launch_climb_accel_", "set_launch_climb_accel", "launch climb acceleration"),
+                ("launch.lateral_rate_max", "launch_lateral_rate_max_", "set_launch_lateral_rate_max", "launch lateral rate"),
+                ("launch.los_rate_tau", "launch_los_rate_tau_", "set_launch_los_rate_tau", "launch LOS rate time constant"),
+                ("launch.yaw_rate_max", "launch_yaw_rate_max_", "set_launch_yaw_rate_max", "launch yaw rate")):
+            with self.subTest(parameter=name):
+                self.assertIn(name, decl)
+                self.assertEqual(decl[name][0], "double")
+                self.assertEqual(as_number(decl[name][1]), 0.0)
+                self.assertRegex(controller, r"double\s+%s = 0\.0;" % member)
+                self.assertEqual(len(re.findall(r'controller_->%s\(\s*this->get_parameter\("%s"\)\.as_double\(\)\);' % (setter, name),
+                                          node)), 1, "the setting must reach the controller, once")
+                # declared with the launch block's own: after the boost's keys, before the controller's
+                self.assertLess(node.index('declare_parameter<double>("launch.max_duration"'),
+                                node.index('declare_parameter<double>("%s",' % name))
+                self.assertLess(node.index('declare_parameter<double>("%s",' % name),
+                                node.index('declare_parameter<double>("controller.K_fwd"'))
+                self.assertIn("if (!std::isfinite(v) || v < 0.0)\n"
+                              "            throw std::invalid_argument(\"%s must be finite and nonnegative\");" % message,
+                              controller, "the setting must be validated before it reaches the law")
+                self.assertEqual(controller.count("%s = v;" % member), 1, "one writer: its setter")
+        # the former names (controller.launch_*) survive nowhere that a reader, a yaml or a --param
+        # override could still use them: a yaml key or a --param override of an undeclared name is
+        # silently ignored. The node source keeps the prefix once, in its refusal of them (below).
+        documents = [ROOT / "src" / "advanced_hybrid_controller.h", YAML, HARNESS_PROFILE,
+                     (ROOT / "config" / "bench_rig_params.yaml"), LAUNCH,
+                     ROOT / "test" / "controller_launch_quarantine_test.cpp",
+                     ROOT / ".github" / "copilot-instructions.md", ROOT / "AGENTS.md", ROOT / "CLAUDE.md"]
+        if MISSION_SCRIPT.is_file():
+            documents.append(MISSION_SCRIPT)
+        for path in documents:
+            if path.is_file():
+                with self.subTest(document=str(path)):
+                    self.assertNotIn("controller.launch_", path.read_text())
+        self.assertEqual([k for k in declared() if k.startswith("controller.launch_")], [],
+                         "declared under launch.* alone, not under controller.* as well")
+        # ...and the node refuses a profile or an override that still carries one, instead of taking
+        # the five silently at 0 and flying the law as before (the bridge's pattern for renamed keys)
+        guard = 'if (override.first.rfind("controller.launch_", 0) == 0)'
+        self.assertEqual(node.count("controller.launch_"), 1, "in the node the prefix appears in that refusal alone")
+        refusal = node[node.index(guard):].split("}\n", 1)[0]
+        self.assertIn("throw std::invalid_argument(", refusal)
+        for key in self.LAUNCH_QUARANTINE:
+            self.assertIn("launch." + key, refusal, "the message must say where the setting went")
+        self.assertTrue(node[:node.index(guard)].rstrip().endswith(
+            "for (const auto &override : this->get_node_parameters_interface()->get_parameter_overrides()) {"),
+            "the refusal must look at every override the node was given")
+        self.assertLess(node.index('declare_parameter<double>("launch.yaw_rate_max"'), node.index(guard))
+        reads = set(re.findall(r'get_parameter\("(%s)"' % "launch\\.\\w+", node))
+        self.assertEqual(reads, {"launch." + k for k in (*self.LAUNCH_BOOST, *self.LAUNCH_QUARANTINE)},
+                         "the launch block's keys are read back, all of them, and nothing else under launch.*")
+        # they are the launch block's in the profile - its last five keys, after the boost's six - and
+        # nothing of them is left under the controller's
+        params = yaml.safe_load(YAML.read_text())["interceptor_node_relative_imm_ukf"]["ros__parameters"]
+        self.assertEqual(list(params["launch"]), [*self.LAUNCH_BOOST, *self.LAUNCH_QUARANTINE],
+                         "the boost's six keys, then the quarantine's five, in this order")
+        self.assertEqual([k for k in params["controller"] if k.startswith("launch_")], [])
+        # the frozen harness profile carries none of the five: a key it leaves out runs at the declared
+        # 0, which is what keeps the ROS harness on the former law
+        harness = yaml.safe_load(HARNESS_PROFILE.read_text())["interceptor_node_relative_imm_ukf"]["ros__parameters"]
+        self.assertEqual(sorted(harness["launch"]), sorted(self.LAUNCH_BOOST),
+                         "the harness profile's launch block is the boost's six keys, none of the quarantine's")
+        # the launch settings live in a ground launch's quarantine alone: never a standing start's
+        # (its hover handover keeps the law it has flown on), never once the observer is active
+        self.assertIn("const bool launch_quarantine = from_rest_pn && !leso.active && !standing_start_;",
+                      controller)
+        self.assertIn("const bool launch_climb_bound = !standing_start_ && ground_launch_ && ground_launch_pn_ &&\n"
+                      "                                         launch_climb_margin_ > 0.0;", controller)
+        # the acceleration cap rides on the bound's gate alone (a cap without the bound does nothing)
+        self.assertIn("if (launch_climb_bound && launch_climb_accel_ > 0.0)", controller)
+        # the lateral cap, the heading budget and the roll compensation read that window
+        self.assertEqual(controller.count("launch_quarantine && launch_lateral_rate_max_ > 0.0"), 1)
+        self.assertEqual(controller.count("launch_quarantine && launch_yaw_rate_max_ > 0.0"), 3)
+        self.assertEqual(controller.count("launch_quarantine && launch_los_rate_tau_ > 1e-6"), 1)
+        # the launch's yaw budget is the roll compensation's alone: the error law keeps max_yaw_rate
+        self.assertIn("clamp(yaw_roll_comp, -launch_yaw_rate_max_, launch_yaw_rate_max_)", controller)
+        self.assertRegex(controller, r"clamp\(K_yaw \* los_az_err, -max_yaw_rate_, max_yaw_rate_\)")
+        self.assertIn("yaw_lim = std::min(max_body_rate_, launch_yaw_rate_max_ + yaw_lim);", controller)
+        # the compensation is the camera's azimuth rate under a pitch joint that holds the camera's
+        # world elevation, not a body-fixed axis's (adversarial review, 2026-12-18: the body-fixed
+        # form had the wrong sign on a rolled body's pitch-over), and fades out towards the zenith
+        self.assertIn("const double authority = y_b.cross(c_w)(2);", controller)
+        self.assertIn("const double w_s = clamp(-omega_world.cross(c_w)(2) * authority / (authority * authority + 0.04),", controller)
+        self.assertIn("yaw_roll_comp = -fade * (omega_world(2) - omega_world.dot(c_w) * c_w(2) + w_s * y_b(2)) / c_hor2;", controller)
+        self.assertIn("const double fade = clamp((c_hor2 - 0.1) / 0.1, 0.0, 1.0);", controller)
+        # the lateral continuity starts from the craft's own attitude at the release, never the launch axis
+        self.assertIn("const Eigen::Vector3d z_held = R_b2n.col(2);", controller)
+        self.assertNotIn("const Eigen::Vector3d z_launch = launch_z_", controller)
+        # the lateral reference's continuity from the held attitude is armed at the boost's exit only
+        self.assertEqual(controller.count("lateral_ref_from_launch_ = ground_launch_pn_ && launch_lateral_rate_max_ > 0.0;"), 1)
+        boost_exit = controller.split("if (released || up_to_speed || timed_out) {", 1)[1].split("} else {", 1)[0]
+        self.assertIn("lateral_ref_from_launch_ = ground_launch_pn_ && launch_lateral_rate_max_ > 0.0;", boost_exit)
+        # with all three at 0 nothing of the launch branch can act (the former law, bit for bit:
+        # controller_rail_exit_test pins it)
+        self.assertEqual(len(re.findall(r"^\s+lateral_ref_from_launch_ = false;$", controller, re.M)), 2,
+                         "cleared with the launch state, and consumed on its one tick")
 
     def test_elevation_along_los_forwarding(self):
         """leso.el_along_los / LesoInput::a_el_max (2026-12-16): the elevation command's along-LOS
@@ -422,7 +545,10 @@ class LesoParamsConsistencyTest(unittest.TestCase):
 
     def test_launch_defaults_equal_profile(self):
         """launch.*: the node's declared defaults are the profile's values - they are what runs when
-        a profile omits a key (the bench profile sets only enable)."""
+        a profile omits a key (the bench profile sets only enable). The launch block's five
+        quarantine settings (2026-12-18, LAUNCH_QUARANTINE) are the exception: a profile that omits
+        them must get the law as before, so they are declared 0 like the controller's struct
+        (test_launch_quarantine_settings pins that), not at the main profile's values."""
         decl = declared()
         doc = yaml.safe_load(YAML.read_text())
         launch = doc["interceptor_node_relative_imm_ukf"]["ros__parameters"]["launch"]
@@ -432,10 +558,20 @@ class LesoParamsConsistencyTest(unittest.TestCase):
             text = ("true" if value else "false") if isinstance(value, bool) else str(value)
             want, got = as_number(text), as_number(decl[name][1])
             self.assertIsNotNone(got, f"{name}: the declared default must be a plain number")
+            if key in self.LAUNCH_QUARANTINE:
+                self.assertEqual(got, 0.0, f"{name}: a profile that omits it must get the law as before")
+                continue
             self.assertAlmostEqual(got, want, places=9, msg=f"{name}: declared default {got:g} != profile {want:g}")
-        self.assertGreaterEqual(len(launch), 5, "the launch block lost its parameters")
+        # the block is the boost's six keys and the quarantine's five, nothing else
+        self.assertEqual(sorted(set(launch) - set(self.LAUNCH_QUARANTINE)), sorted(self.LAUNCH_BOOST),
+                         "the boost's keys of the launch block")
         self.assertEqual(sorted(k for k in decl if k.startswith("launch.")), sorted(f"launch.{k}" for k in launch),
                          "every declared launch.* parameter is in the profile and vice versa")
+        # the boost's keys are the bench profile's exception too: it sets only enable, the rest is the
+        # node's - which must be what the main profile flies
+        bench = yaml.safe_load((ROOT / "config" / "bench_rig_params.yaml").read_text())["interceptor_node_relative_imm_ukf"]["ros__parameters"]["launch"]
+        self.assertEqual(sorted(bench), ["enable"], "the bench profile sets only launch.enable")
+        self.assertFalse(bench["enable"])
 
     def test_leso_defaults_are_consistent_numbers(self):
         """The struct's own invariants (parse the file, so a typo cannot slip through)."""

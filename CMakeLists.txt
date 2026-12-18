@@ -115,6 +115,13 @@ if(BUILD_TESTING)
     target_link_libraries(controller_standing_start_climb_test m)
     add_test(NAME controller_standing_start_climb_test COMMAND controller_standing_start_climb_test)
 
+    # A ground launch's settings for the observer's launch quarantine (the climb bound and its
+    # acceleration cap, the lateral reference's slew cap and continuity, the quarantine law's
+    # LOS-rate EMA, the heading's roll compensation and budget).
+    add_executable(controller_launch_quarantine_test test/controller_launch_quarantine_test.cpp)
+    target_link_libraries(controller_launch_quarantine_test m)
+    add_test(NAME controller_launch_quarantine_test COMMAND controller_launch_quarantine_test)
+
     # Pins an airborne engagement, the boost without an accelerometer reading and the observer stack
     # bit-for-bit against a table recorded before the held-only boost refactor, and the ground-launch-only
     # guidance branches (test/rail_exit_golden.h).
