@@ -2,10 +2,12 @@
 # 三轴自由姿态测试台专用参数剖面 (bench rig profile)
 # ============================================================================
 # 用法（本文件是 relative_imm_ukf_params.yaml 的副本 + 台架覆盖，可独立加载）:
-# 注意（2026-12-17 核对）: 副本停留在 2026-12-07 之前的版本，比主 yaml 少 47 个键 —— guidance.backend
-# 与整个 leso.* 块（节点默认 imm_ukf；含 leso.az_zenith_cos2、leso.el_along_los）、launch.*、controller 的
-# arrival_axial_*/gimbal_window_*/ground_launch_pn/max_yaw_rate/standing_start/standing_start_climb_margin/
-# a_lat_bank_*/visual_speed_slope、topics.attitude_increment/extended_state。这些键走节点默认值；要让台架
+# 注意（2026-12-17 核对，2026-12-18 重数）: 副本停留在 2026-12-07 之前的版本，比主 yaml 少 52 个键 ——
+# guidance.backend 与整个 leso.* 块（节点默认 imm_ukf；含 leso.az_zenith_cos2、leso.el_along_los）、launch.*
+# （助推六键中除 enable 外的五个，加 2026-12-18 起地面发射隔离期的五个: launch.climb_margin/climb_accel/lateral_rate_max/
+# los_rate_tau/yaw_rate_max）、controller 的 arrival_axial_*/gimbal_window_*/ground_launch_pn/max_yaw_rate/
+# standing_start/standing_start_climb_margin/a_lat_bank_*/visual_speed_slope、topics.attitude_increment/
+# extended_state。这些键走节点默认值；要让台架
 # 跟上主 yaml 的导引，需手动同步。
 # 2026-12-17 起节点默认值不再等于主 yaml 的飞行值，本文件里显式写的 controller.turn_radius_cap_factor 0.8
 # 也是旧值：台架上按本文件 + guidance.backend=leso 起节点，飞的是旧律（坡度削减 20/45、a_lat_max 12、

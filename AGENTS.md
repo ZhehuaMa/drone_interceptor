@@ -41,7 +41,7 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
 - **Odometry-free**: ego-motion from IMU only; the controller's lateral observability dither provides the
   parallax baseline that makes monocular depth/scale observable
 - **Controller**: PN (proportional navigation) + IBVS, FOV keep-in-frame guard, soft-start ramp, axial jerk limit,
-  ground-launch boost (`launch.*`, six parameters: `enable`, `thrust_g`, `release_accel`,
+  ground-launch boost (the launch block's first six keys: `enable`, `thrust_g`, `release_accel`,
   `release_debounce`, `exit_speed`, `max_duration`; armed when the bridge's landed state is ON_GROUND
   at the mission trigger; the only boost since 2026-12-04). The craft sits on the launcher's latch
   (卡扣) in its mounted attitude and the boost's one job is to get it off: the whole attitude is held
@@ -84,6 +84,29 @@ camera_pose_history.h         — timestamped camera orientation ring buffer (de
   a real hover handover must pass it true (the simulator's mission script writes it).
   Tests: `test/controller_rail_exit_test.cpp` section 6, `test_standing_start`,
   `test/controller_standing_start_climb_test.cpp`, `test_standing_start_climb_margin`.
+- **A ground launch's quarantine settings** (2026-12-18, SIMULATOR EVIDENCE ONLY): five `launch.*`
+  parameters - the profile's `launch:` block, after the boost's six keys, and declared next to those
+  in the node - for a mission that began on a launcher or in a hand while the observer is held in
+  its launch quarantine, each 0 = off (the node's default, the controller's struct's own) = the law
+  as before. Unlike the boost's keys, a profile that omits them does not get the main profile's
+  values (the frozen harness profile and the bench profile keep the former law):
+  `launch.climb_margin` (the profile: 1.5) and `launch.climb_accel` (10):
+  the cascade's climb is capped at margin x the collision course's climb rate the craft is
+  realising, and the vertical acceleration at that value meanwhile - the craft approaches the bound
+  instead of running into it at the a_z clamp; `launch.lateral_rate_max` (0.5 rad/s):
+  the lateral tilt reference's slew cap, and the reference continues from the attitude the craft
+  was held in when the boost ends; `launch.los_rate_tau` (0.3 s): an EMA on the
+  measured LOS rate the quarantine law reads; `launch.yaw_rate_max` (1.2 rad/s): the
+  heading channel turns against the camera-azimuth swing the tilt channel's roll imparts (the
+  camera axis from the gimbal pose), within this budget - the error law keeps `controller.max_yaw_rate`.
+  They act under `controller.ground_launch_pn`, for a ground launch only: a standing start keeps
+  the laws its hover handover has flown on, and nothing of them lasts past the quarantine.
+  Tests: `test/controller_launch_quarantine_test.cpp`, `test_launch_quarantine_settings`;
+  `[LESO-CFG] ... lnClimb=<margin>/<accel> lnLat=.. lnTau=.. lnYaw=..` says what flew. The three
+  pointing settings last only while the observer is held; the climb bound is latched like the
+  standing start's (a later dropout of the elevation law runs the cascade bounded). The heading's
+  compensation is the azimuth rate of the camera the pitch joint actually holds (it keeps the
+  camera's world elevation), not of a body-fixed axis.
 - **Observability dither close-gates** (3 conditions, ALL must hold to dither): estimated range >
   `controller.dither_min_range`; bbox < `controller.dither_max_bbox` px (direct observable,
   immune to the (W, range) scale error that blinds the range gate — a large bbox = good size-SNR /
@@ -199,10 +222,12 @@ Alternative to the PN/IBVS controller above; the IMM-UKF keeps running in parall
 - Node plumbing: `leso.*` parameters -> `leso::LesoParams` -> `leso_.setParams(p)`, which
   MUST run after every `p.*` assignment. **`declare_parameter` defaults override the struct
   defaults** whenever a profile omits a key — keep them equal
-  (`test/leso_params_consistency_test.py`, static; no exception since 2026-12-04 - the same test
-  pins that the `launch.*` declared defaults are the profile's values, and that the ground-launch
-  gate reaches the observer only through `LesoStack::reset`'s second argument, taken from the landed
-  state before that reset). `[LESO-CFG]` in the node log is the effective configuration;
+  (`test/leso_params_consistency_test.py`, static; the one group declared at the profile's values
+  rather than a struct's is the boost's six `launch.*` keys - the same test pins it, and that the
+  launch block's five quarantine keys (2026-12-18) are declared like the controller's, 0 = the law
+  as before, and that the ground-launch gate reaches the observer only through
+  `LesoStack::reset`'s second argument, taken from the landed state before that reset).
+  `[LESO-CFG]` in the node log is the effective configuration;
   `/fpv/leso/debug` (100 Hz, `leso.debug_topic`) the diagnostics.
 - `config/relative_imm_ukf_params.yaml` is the REAL machine's profile since 2026-12-07:
   `leso.*` and the keys marked `[LESO profile]` are the control parameters the AirSim mission

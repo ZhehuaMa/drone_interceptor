@@ -162,13 +162,43 @@ void InterceptorNodeRelativeIMMUKF::declare_parameters() {
     // force along body up minus g cos(tilt): zero on the latch) above launch.release_accel for
     // launch.release_debounce, and the guidance takes over at that moment. launch.exit_speed is
     // the fallback exit for a detector that does not fire, launch.max_duration the timeout.
-    // (Declared defaults = the profile's values, config/relative_imm_ukf_params.yaml.)
+    // (The boost's declared defaults = the profile's values, config/relative_imm_ukf_params.yaml.)
     this->declare_parameter<bool>("launch.enable", true);
     this->declare_parameter<double>("launch.thrust_g", 4.0);
     this->declare_parameter<double>("launch.release_accel", 2.0);       // m/s^2, body-axis acceleration that says the craft is free
     this->declare_parameter<double>("launch.release_debounce", 0.02);   // s, it must stay above that for this long
     this->declare_parameter<double>("launch.exit_speed", 5.0);          // m/s, fallback exit: climb rate or speed along the launch axis
     this->declare_parameter<double>("launch.max_duration", 2.0);        // s, safety timeout
+    // A ground launch's (launcher or hand) five settings for the observer's launch quarantine
+    // (2026-12-18) - the launch's, not the boost's. Unlike the six above, a profile that omits one
+    // of them runs the law as before (the declared default is the controller's own, 0), never the
+    // main profile's value: the frozen harness profile and the bench profile must keep the former
+    // law. Each 0 = off.
+    // ...the climb: while the observer is held, at most this many times the collision course's
+    // climb rate the craft is realising (the standing start's bound, with its own size);
+    this->declare_parameter<double>("launch.climb_margin", 0.0);
+    // ...and the vertical acceleration's clamp while that bound is in force (m/s^2; 0 =
+    // physics.a_z_limit): the craft approaches the bound instead of running into it;
+    this->declare_parameter<double>("launch.climb_accel", 0.0);
+    // ...the lateral tilt reference's slew cap in the quarantine (rad/s): the camera sits near the
+    // thrust axis, a roll swings its azimuth, and the tracker's lagging box feeds that back;
+    this->declare_parameter<double>("launch.lateral_rate_max", 0.0);
+    // ...an EMA of that time constant (s) on the measured LOS rate that feeds the quarantine law
+    // (0 = none): the tracker's lagging box adds tenths-second swings under the pitch-over;
+    this->declare_parameter<double>("launch.los_rate_tau", 0.0);
+    // ...the heading channel's rate budget there (rad/s), for its turn against the camera azimuth
+    // swing the roll imparts to the camera on its pitch joint.
+    this->declare_parameter<double>("launch.yaw_rate_max", 0.0);
+    // These five sat under the controller namespace, with a "launch_" prefix, until they moved into
+    // the launch block (2026-12-18). A profile or a --param override still carrying those old names
+    // would be dropped silently and the node would fly the law as before: refuse it, as the bridge
+    // refuses its renamed keys.
+    for (const auto &override : this->get_node_parameters_interface()->get_parameter_overrides()) {
+        if (override.first.rfind("controller.launch_", 0) == 0)
+            throw std::invalid_argument("Unsupported parameter '" + override.first +
+                                        "': the launch quarantine's settings are launch.climb_margin, launch.climb_accel, "
+                                        "launch.lateral_rate_max, launch.los_rate_tau and launch.yaw_rate_max");
+    }
     // Guidance tuning (set_guidance_tuning) — operator-facing knobs promoted from hardcoded.
     this->declare_parameter<double>("controller.K_fwd", 2.0);       // axial accel gain
     this->declare_parameter<double>("controller.K_az", 2.0);        // vertical-speed tracking gain
@@ -521,6 +551,13 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
     standing_start_ = this->get_parameter("controller.standing_start").as_bool();
     controller_->set_standing_start_climb_margin(
         this->get_parameter("controller.standing_start_climb_margin").as_double());
+    // the launch's five quarantine settings (declared with the boost's, read here with the controller's)
+    controller_->set_launch_climb_margin(this->get_parameter("launch.climb_margin").as_double());
+    controller_->set_launch_climb_accel(this->get_parameter("launch.climb_accel").as_double());
+    controller_->set_launch_lateral_rate_max(
+        this->get_parameter("launch.lateral_rate_max").as_double());
+    controller_->set_launch_yaw_rate_max(this->get_parameter("launch.yaw_rate_max").as_double());
+    controller_->set_launch_los_rate_tau(this->get_parameter("launch.los_rate_tau").as_double());
     launch_enable_ = this->get_parameter("launch.enable").as_bool();
     launch_thrust_g_ = this->get_parameter("launch.thrust_g").as_double();
     launch_release_accel_ = this->get_parameter("launch.release_accel").as_double();
@@ -729,8 +766,9 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
             "bpx=%.0f att_eta_on=%.2f att_floor=%.2f glAtt=%.2f glClose=%.2f glQ=%d stand=%d gyro=%d W=%.2f freeze=%d yawff=%.2f elTermMax=%.2f zen2=%d elLos=%d "
             "etaEst=%s b0Src=%s win=[%.2f,%.2f] gain=%.2f rej=%.1f carry=%.2f sizeTau=%.3f "
             // the controller values a profile that omits them runs at the declared (former)
-            // defaults for: speed cap, bank taper, the standing start's climb bound
-            "cap=%.2f bank=%.0f/%.0f ssClimb=%.2f",
+            // defaults for: speed cap, bank taper, the standing start's climb bound, and the
+            // ground launch's five quarantine settings (launch.*, 0 = the law as before)
+            "cap=%.2f bank=%.0f/%.0f ssClimb=%.2f lnClimb=%.2f/%.1f lnLat=%.2f lnTau=%.2f lnYaw=%.2f",
             p.wo, p.N, p.N_low, p.N_ldot_lo, p.N_ldot_hi, p.x2_ctrl_tau, p.x2_deadband, p.a_lat_max,
             p.apn_kr, p.quarantine_s, (int)leso_use_est_los_,
             (int)leso_vertical_pn_, leso_aim_drop_, (int)p.sft_enable, p.sft_eta_on, p.sft_a_brk,
@@ -749,7 +787,12 @@ void InterceptorNodeRelativeIMMUKF::load_parameters() {
             this->get_parameter("controller.turn_radius_cap_factor").as_double(),
             this->get_parameter("controller.a_lat_bank_start_deg").as_double(),
             this->get_parameter("controller.a_lat_bank_end_deg").as_double(),
-            this->get_parameter("controller.standing_start_climb_margin").as_double());
+            this->get_parameter("controller.standing_start_climb_margin").as_double(),
+            this->get_parameter("launch.climb_margin").as_double(),
+            this->get_parameter("launch.climb_accel").as_double(),
+            this->get_parameter("launch.lateral_rate_max").as_double(),
+            this->get_parameter("launch.los_rate_tau").as_double(),
+            this->get_parameter("launch.yaw_rate_max").as_double());
     }
     radar_topic_target_ = this->get_parameter("radar.topic_target").as_string();
     radar_topic_own_ = this->get_parameter("radar.topic_interceptor").as_string();
